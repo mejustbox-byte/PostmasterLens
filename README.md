@@ -33,7 +33,8 @@
 Нужны Windows с Windows PowerShell 5.1, доменный компьютер и учётная запись с ролями Exchange
 (список — в [docs/rbac.md](docs/rbac.md)).
 
-1. Скачайте репозиторий (Code → Download ZIP) и распакуйте.
+1. Скачайте `PostmasterLens-…-windows.zip` со страницы [Releases](https://github.com/mejustbox-byte/PostmasterLens/releases)
+   (или репозиторий: Code → Download ZIP) и распакуйте.
 2. Запустите самопроверку (Exchange не нужен; должно быть `0 FAIL`):
    ```
    powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest
@@ -76,6 +77,7 @@ powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\exam
 | `Build-Exe.ps1`, `launcher/Launcher.cs` | сборка `PostmasterLens.exe` встроенным в Windows компилятором |
 | `examples/` | тестовые данные для проверки без реальных писем |
 | `docs/` | документация и снимки экрана |
+| `.github/workflows/release.yml` | релиз по тегу `v*`: сборка exe и публикация на странице Releases |
 | `.github/workflows/ci.yml` | проверка в GitHub Actions: синтаксис, самопроверка, анализ тестового письма, демо-снимки, сборка exe |
 
 ## Состояние

@@ -74,6 +74,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1 -S
 
 Встроенные скрипты шагов CI сохраняются раннером без BOM, поэтому сообщения в них — только латиницей.
 
+Релиз по тегу `v*` собирает отдельный сценарий `.github/workflows/release.yml` — см. [build-exe.md](build-exe.md#выпуск-релиза).
+
 Обновить снимки в `docs/screenshots`: скачать артефакт `screenshots` последнего зелёного запуска и заменить файлы.
 
 ## Exe

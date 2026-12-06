@@ -1,0 +1,128 @@
+name: Релиз (exe по тегу v*)
+
+# Как выпустить: обновить $script:Version в PostmasterLens.ps1 и CHANGELOG.md, слить в main, затем
+#   git tag v1.0.0 && git push origin v1.0.0
+# или создать релиз с новым тегом в веб-интерфейсе GitHub (сценарий допишет к нему файлы).
+# Повторить для существующего тега: Actions -> этот сценарий -> Run workflow -> указать тег.
+# В PR, меняющем сборку, выполняется пробный прогон: всё собирается, но ничего не публикуется.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/release-notes.md'
+      - 'Build-Exe.ps1'
+      - 'launcher/**'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег, например v1.0.0'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref }}
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    env:
+      TAG: ${{ github.event_name == 'pull_request' && 'dry-run' || github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # NB: inline run-scripts are saved by the runner WITHOUT BOM -> keep them ASCII-only for PowerShell 5.1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name != 'pull_request' && format('refs/tags/{0}', env.TAG) || '' }}
+
+      - name: Версия в скрипте совпадает с тегом
+        run: |
+          $m = Select-String -Path .\PostmasterLens.ps1 -Pattern "^\`$script:Version = '([^']+)'" | Select-Object -First 1
+          if (-not $m) { throw 'Version line not found in PostmasterLens.ps1' }
+          $ver = $m.Matches[0].Groups[1].Value
+          $tagVer = $env:TAG -replace '^v', ''
+          Write-Host "Tag: $env:TAG  Script version: $ver"
+          if ($env:TAG -ne 'dry-run' -and $tagVer -ne $ver -and -not $tagVer.StartsWith("$ver.")) {
+            throw "Tag $env:TAG does not match script version $ver. Update `$script:Version in PostmasterLens.ps1."
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Самопроверка и анализ тестового письма
+        run: |
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed (exit $LASTEXITCODE)" }
+          $sum = ([regex]::Match($out, '\d+ OK, \d+ FAIL')).Value
+          "SELFTEST=$sum" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\examples\phishing-sample.eml -Internal contoso.kz -Partners partner.ru | Out-Null
+          if ($LASTEXITCODE -ne 3) { throw "AnalyzeEml: expected exit code 3, got $LASTEXITCODE" }
+          exit 0
+
+      - name: Сборка PostmasterLens.exe
+        run: |
+          .\Build-Exe.ps1
+          if (-not (Test-Path .\PostmasterLens.exe)) { throw 'PostmasterLens.exe was not built' }
+          Get-Content .\build_info.txt
+
+      - name: Пакеты, контрольные суммы, описание
+        run: |
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $name = "PostmasterLens-$env:TAG"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $dist, $stage | Out-Null
+          Get-ChildItem -Force | Where-Object { $_.Name -notlike '.git*' } | Copy-Item -Destination $stage -Recurse -Force
+          # Compress-Archive in PS 5.1 writes '\' into entry names; build zips with '/' instead
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          function New-Zip([string]$zip, [string]$base, $files) {
+            $fs = [IO.File]::Open($zip, [IO.FileMode]::Create)
+            $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+            foreach ($f in $files) {
+              $entry = $f.FullName.Substring($base.Length).TrimStart('\').Replace('\', '/')
+              [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+            $za.Dispose(); $fs.Dispose()
+          }
+          New-Zip (Join-Path $dist "$name-windows.zip") $env:RUNNER_TEMP (Get-ChildItem $stage -Recurse -File)
+          New-Zip (Join-Path $dist "$name-exe.zip") (Get-Location).Path (Get-Item .\PostmasterLens.exe, .\build_info.txt)
+          Copy-Item .\PostmasterLens.exe $dist
+          $lines = Get-ChildItem $dist -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
+          [IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), [string[]]$lines)
+          $lines | ForEach-Object { Write-Host $_ }
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $notes = [IO.File]::ReadAllText((Resolve-Path .\.github\release-notes.md), [Text.Encoding]::UTF8)
+          $notes = $notes.Replace('{{VERSION}}', $env:VERSION).Replace('{{TAG}}', $env:TAG).Replace('{{COMMIT}}', (git rev-parse --short HEAD)).Replace('{{SELFTEST}}', $env:SELFTEST)
+          $notes = $notes.Replace('{{SCRIPT_SHA}}', (Get-FileHash .\PostmasterLens.ps1 -Algorithm SHA256).Hash).Replace('{{EXE_SHA}}', (Get-FileHash .\PostmasterLens.exe -Algorithm SHA256).Hash)
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'notes.md'), $notes, $utf8)
+          "DIST=$dist" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Пробный прогон - файлы релиза как артефакт
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          path: |
+            ${{ env.DIST }}/*
+            ${{ runner.temp }}/notes.md
+
+      - name: Публикация релиза
+        if: github.event_name != 'pull_request'
+        run: |
+          $files = @(Get-ChildItem $env:DIST -File | ForEach-Object { $_.FullName })
+          $notes = Join-Path $env:RUNNER_TEMP 'notes.md'
+          cmd /c "gh release view $env:TAG >nul 2>&1"
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $env:TAG exists: uploading files"
+            gh release upload $env:TAG @files --clobber
+          } else {
+            $pre = @(); if ($env:TAG -match '-') { $pre = @('--prerelease') }
+            gh release create $env:TAG @files --verify-tag --title "PostmasterLens $env:VERSION" --notes-file $notes @pre
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed (exit $LASTEXITCODE)" }
+          exit 0
