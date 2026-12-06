@@ -1,0 +1,3 @@
+# результаты сборки (собираются Build-Exe.ps1 или CI)
+PostmasterLens.exe
+build_info.txt

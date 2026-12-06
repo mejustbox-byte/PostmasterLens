@@ -1,0 +1,7 @@
+# PowerShell 5.1 требует UTF-8 с BOM и CRLF: храним эти файлы байт в байт, без преобразования концов строк
+*.ps1  -text diff
+*.psm1 -text diff
+*.cmd  -text diff
+*.cs   -text diff
+*.eml  -text diff
+*.png  binary
