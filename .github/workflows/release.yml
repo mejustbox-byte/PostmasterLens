@@ -77,9 +77,20 @@ jobs:
           $name = "PostmasterLens-$env:TAG"
           $stage = Join-Path $env:RUNNER_TEMP $name
           New-Item -ItemType Directory -Force -Path $dist, $stage | Out-Null
-          Get-ChildItem -Force | Where-Object { $_.Name -notin '.git', '.github' } | Copy-Item -Destination $stage -Recurse -Force
-          Compress-Archive -Path $stage -DestinationPath (Join-Path $dist "$name-windows.zip") -Force
-          Compress-Archive -Path .\PostmasterLens.exe, .\build_info.txt -DestinationPath (Join-Path $dist "$name-exe.zip") -Force
+          Get-ChildItem -Force | Where-Object { $_.Name -notlike '.git*' } | Copy-Item -Destination $stage -Recurse -Force
+          # Compress-Archive in PS 5.1 writes '\' into entry names; build zips with '/' instead
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          function New-Zip([string]$zip, [string]$base, $files) {
+            $fs = [IO.File]::Open($zip, [IO.FileMode]::Create)
+            $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+            foreach ($f in $files) {
+              $entry = $f.FullName.Substring($base.Length).TrimStart('\').Replace('\', '/')
+              [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($za, $f.FullName, $entry, [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+            $za.Dispose(); $fs.Dispose()
+          }
+          New-Zip (Join-Path $dist "$name-windows.zip") $env:RUNNER_TEMP (Get-ChildItem $stage -Recurse -File)
+          New-Zip (Join-Path $dist "$name-exe.zip") (Get-Location).Path (Get-Item .\PostmasterLens.exe, .\build_info.txt)
           Copy-Item .\PostmasterLens.exe $dist
           $lines = Get-ChildItem $dist -File | Sort-Object Name | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
           [IO.File]::WriteAllLines((Join-Path $dist 'SHA256SUMS.txt'), [string[]]$lines)
