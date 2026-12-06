@@ -20,7 +20,7 @@
 2. Запустите `PostmasterLens.exe` (или `PostmasterLens.cmd`).
 3. Первый запуск лучше сделать через `PostmasterLens-debug.cmd`: самопроверка и видимая консоль.
 
-Параметры командной строки (`-SelfTest`, `-AnalyzeEml`, `-Screenshots`) поддерживает только `PostmasterLens.ps1`, не exe.
+Параметры командной строки (`-SelfTest`, `-AnalyzeEml`, `-Hunt`, `-Screenshots`) поддерживает только `PostmasterLens.ps1`, не exe. Охота по расписанию для SIEM — `docs/scheduled-hunt.md`.
 
 ## Проверка подлинности
 

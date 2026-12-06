@@ -1251,7 +1251,7 @@ function Get-MailAnalysis([string]$raw, $internal, $partners, $watch = @()) {
     if (-not $urls.Count -and $texts.Count) { & $add 'Ссылки' '-' 'ссылок не найдено' 'OK' }
 
     # --- вложения
-    foreach ($a in $atts) { & $add 'Вложения' $a.Имя ("{0}  |  {1:N0} байт  |  {2}  |  {3}" -f $a.SHA256, $a.Размер, $a.Тип, $a.Примечания) $a.Оценка }
+    foreach ($a in $atts) { & $add 'Вложения' $a.Имя ("{3}  |  {2}  |  {1:N0} байт  |  SHA256 {0}" -f $a.SHA256, $a.Размер, $a.Тип, $a.Примечания) $a.Оценка }
     if (-not $atts.Count) {
         $ha = Get-H $hdr 'X-MS-Has-Attach'
         $note = if ($parts.Count -le 1 -and $ha -match 'yes') { 'есть вложения, но вставлены только заголовки: откройте полный .eml (Outlook: Файл - Сохранить как)' } else { 'вложений нет' }
