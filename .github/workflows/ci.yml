@@ -13,6 +13,7 @@ jobs:
       run:
         shell: powershell
     steps:
+      # NB: inline run-scripts are saved by the runner WITHOUT BOM -> keep them ASCII-only for PowerShell 5.1
       - uses: actions/checkout@v4
 
       - name: Синтаксис всех .ps1 (парсер PowerShell 5.1)
@@ -24,22 +25,22 @@ jobs:
             [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
             foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad++ }
           }
-          if ($bad) { throw "Синтаксических ошибок: $bad" }
-          Write-Host 'Синтаксис в порядке.'
+          if ($bad) { throw "Syntax errors: $bad" }
+          Write-Host 'Syntax OK'
 
       - name: Самопроверка (-SelfTest)
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest
-          if ($LASTEXITCODE -ne 0) { throw "Самопроверка не пройдена (код $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed (exit $LASTEXITCODE)" }
 
       - name: Демо-режим и снимки окна (-Screenshots)
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'screenshots'
           powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1 -Screenshots $dir
-          if ($LASTEXITCODE -ne 0) { throw "Демо-режим завершился с ошибкой (код $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "Demo mode failed (exit $LASTEXITCODE)" }
           $n = @(Get-ChildItem $dir -Filter *.png).Count
-          Write-Host "Снимков: $n"
-          if ($n -lt 13) { throw "Ожидалось 13 снимков, получено $n" }
+          Write-Host "Screenshots: $n"
+          if ($n -lt 13) { throw "Expected 13 screenshots, got $n" }
 
       - name: Сборка PostmasterLens.exe
         run: |
