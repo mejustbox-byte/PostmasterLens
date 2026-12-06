@@ -1551,6 +1551,7 @@ function Set-Grid($grid, $rows, [string]$name, [switch]$NoSave) {
     foreach ($c in $grid.Columns) { if ($c.ValueType -eq [datetime]) { $c.DefaultCellStyle.Format = 'dd.MM.yyyy HH:mm:ss' } }
     try { $grid.AutoResizeColumns([System.Windows.Forms.DataGridViewAutoSizeColumnsMode]::DisplayedCells) } catch { }
     foreach ($c in $grid.Columns) { if ($c.Width -gt 420) { $c.Width = 420 } elseif ($c.Width -lt 50) { $c.Width = 50 } }
+    $grid.ClearSelection()
     Update-GridCount $grid
     if ($rows.Count -gt $max) { Write-AppLog "Показаны первые $max из $($rows.Count) строк; полностью — в CSV." }
     if (-not $NoSave -and $rows.Count) { $csv = Export-Grid $grid -All; Write-AppLog "Сохранено ($($rows.Count) строк): $csv" }
@@ -2230,8 +2231,8 @@ $U.TabMail = Add-Tab '5. Анализ письма / вложений' (New-Stac
 # --- вкладка: ящики
 $U.MbxQuery = New-Text 220
 $U.MbxQuery.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Return') { $e.SuppressKeyPress = $true; Invoke-Ui 'Поиск ящика' { Do-FindMbx } -NeedConn } })
-$U.MbxList = New-Memo 300 95
-$U.Kql = New-Memo 560 95
+$U.MbxList = New-Memo 260 66
+$U.Kql = New-Memo 640 66
 $U.HasAtt = New-Check 'только с вложениями'
 $U.DangerAtt = New-Check 'опасные вложения (exe, js, lnk, iso, docm, zip...)'
 $U.AttName = New-Text 140

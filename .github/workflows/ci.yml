@@ -33,6 +33,13 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw "Self-test failed (exit $LASTEXITCODE)" }
 
+      - name: Разрешение экрана 1920x1080 для снимков
+        continue-on-error: true
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+
       - name: Демо-режим и снимки окна (-Screenshots)
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'screenshots'
