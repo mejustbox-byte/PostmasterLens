@@ -65,7 +65,18 @@ powershell -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1 -Screenshots 
 закрывается. Удобно для показа программы без доступа к почте и для проверки, что интерфейс работает на
 конкретном компьютере.
 
-### 6. Как exe
+### 6. Анализ письма из командной строки (без Exchange и без окна)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\examples\phishing-sample.eml -Internal contoso.kz -Partners partner.ru
+```
+
+Печатает в консоль ту же таблицу, что вкладка 5, и сохраняет CSV в `Документы\PostmasterLens`. `-Internal` — свои
+домены, `-Partners` — партнёрские домены и бренды (через запятую); по ним ищутся похожие домены.
+Код выхода: `0` — OK, `2` — ВНИМАНИЕ, `3` — РИСК, `1` — ошибка (файл не найден и т. п.). Пример вывода —
+в [examples/README.md](../examples/README.md).
+
+### 7. Как exe
 
 См. [build-exe.md](build-exe.md): `Build-Exe.ps1` собирает `PostmasterLens.exe` из того же скрипта.
 

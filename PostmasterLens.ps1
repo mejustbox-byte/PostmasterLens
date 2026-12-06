@@ -1429,6 +1429,9 @@ if ($AnalyzeEml) {
         $res = Get-MailAnalysis $raw (Split-List $Internal) (Split-List $Partners)
         Write-AppLog ("Анализ письма (командная строка): {0} (SHA256 {1}): {2}" -f $path, (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash, $res.Rows[0].Значение)
         $res.Rows | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+        $csv = Join-Path $script:OutDir ('mail_analysis_{0}.csv' -f (Stamp))
+        $res.Rows | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+        Write-Host "CSV: $csv"
         $v = $res.Rows[0].Оценка
         if ($v -eq 'РИСК') { exit 3 } elseif ($v -eq 'ВНИМАНИЕ') { exit 2 } else { exit 0 }
     } catch { Write-Host "ОШИБКА: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }

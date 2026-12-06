@@ -41,6 +41,12 @@
 3. Запустите программу двойным щелчком по `PostmasterLens.cmd`.
 4. Вверху окна введите FQDN сервера Exchange, домен, логин и пароль → **Подключиться**.
 
+Проверить письмо можно и без окна и без Exchange (код выхода: 0 — OK, 2 — ВНИМАНИЕ, 3 — РИСК):
+
+```
+powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\examples\phishing-sample.eml -Internal contoso.kz
+```
+
 Подробно — в [docs/installation.md](docs/installation.md).
 
 ## Документация
@@ -70,7 +76,7 @@
 | `Build-Exe.ps1`, `launcher/Launcher.cs` | сборка `PostmasterLens.exe` встроенным в Windows компилятором |
 | `examples/` | тестовые данные для проверки без реальных писем |
 | `docs/` | документация и снимки экрана |
-| `.github/workflows/ci.yml` | проверка в GitHub Actions: синтаксис, самопроверка, демо-снимки, сборка exe |
+| `.github/workflows/ci.yml` | проверка в GitHub Actions: синтаксис, самопроверка, анализ тестового письма, демо-снимки, сборка exe |
 
 ## Состояние
 
