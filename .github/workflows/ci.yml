@@ -33,6 +33,12 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw "Self-test failed (exit $LASTEXITCODE)" }
 
+      - name: Анализ тестового письма из командной строки (-AnalyzeEml)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\examples\phishing-sample.eml -Internal contoso.kz -Partners partner.ru
+          Write-Host "Exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 3) { throw "Expected exit code 3 (RISK), got $LASTEXITCODE" }
+
       - name: Разрешение экрана 1920x1080 для снимков
         continue-on-error: true
         run: |

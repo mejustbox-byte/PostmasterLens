@@ -21,11 +21,19 @@
                    (без Exchange и без окна: проверяет логику анализа на тестовых данных)
   Демо-снимки:     powershell -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1 -Screenshots .\shots
                    (без Exchange: окно заполняется вымышленными данными, каждая вкладка сохраняется в PNG)
+  Анализ письма:   powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\письмо.eml -Internal contoso.kz
+                   (без окна; код выхода: 0 OK, 2 ВНИМАНИЕ, 3 РИСК, 1 ошибка)
 
   Пароль нигде не сохраняется. Все действия пишутся в протокол Документы\PostmasterLens\log_ггггММдд.txt,
   все результаты автоматически сохраняются в CSV там же. Файл хранить в UTF-8 с BOM.
 #>
-param([switch]$SelfTest, [string]$Screenshots)
+param(
+    [switch]$SelfTest,
+    [string]$Screenshots,
+    [string]$AnalyzeEml,
+    [string]$Internal = '',
+    [string]$Partners = ''
+)
 
 $ErrorActionPreference = 'Stop'
 $script:Version = '1.0'
@@ -1411,6 +1419,19 @@ function ConvertTo-DataTable($rows) {
 if ($SelfTest) {
     $failed = Invoke-SelfTest
     if ($failed) { exit 1 } else { exit 0 }
+}
+
+# Анализ письма из командной строки, без окна
+if ($AnalyzeEml) {
+    try {
+        $path = (Resolve-Path -LiteralPath $AnalyzeEml).Path
+        $raw = [IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
+        $res = Get-MailAnalysis $raw (Split-List $Internal) (Split-List $Partners)
+        Write-AppLog ("Анализ письма (командная строка): {0} (SHA256 {1}): {2}" -f $path, (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash, $res.Rows[0].Значение)
+        $res.Rows | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+        $v = $res.Rows[0].Оценка
+        if ($v -eq 'РИСК') { exit 3 } elseif ($v -eq 'ВНИМАНИЕ') { exit 2 } else { exit 0 }
+    } catch { Write-Host "ОШИБКА: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
 }
 
 # ================================================================

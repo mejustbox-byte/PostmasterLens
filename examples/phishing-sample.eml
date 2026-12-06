@@ -1,0 +1,36 @@
+Received: from mx.contoso.kz (10.0.0.5) by mbx01.contoso.kz (10.0.0.6) with SMTP; Mon, 7 Dec 2026 10:15:30 +0500
+Received: from evil-host.example (unknown [198.51.100.7]) by mx.contoso.kz with ESMTP; Mon, 7 Dec 2026 10:15:00 +0500
+Authentication-Results: mx.contoso.kz; spf=fail smtp.mailfrom=c0ntoso.kz; dkim=none; dmarc=fail header.from=c0ntoso.kz
+X-MS-Exchange-Organization-SCL: 6
+From: "Бухгалтерия contoso.kz <buh@contoso.kz>" <billing@c0ntoso.kz>
+Reply-To: pay@evil.ru
+To: user1@contoso.kz
+Subject: =?utf-8?B?0KHRh9GR0YIg4oSWNzc3INC6INC+0L/Qu9Cw0YLQtQ==?=
+Date: Mon, 7 Dec 2026 10:14:55 +0500
+Message-ID: <abc123@c0ntoso.kz>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUND1"
+
+--BOUND1
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PGEgaHJlZj0iaHR0cDovL2MwbnRvc28ua3ovbG9naW4iPmh0dHBzOi8vY29u
+dG9zby5rei9sb2dpbjwvYT4gPGEgaHJlZj0iaHR0cDovLzIwMy4wLjExMy45L3guZXhlIj7RhNCw
+0LnQuzwvYT48L2JvZHk+PC9odG1sPg==
+--BOUND1
+Content-Type: application/octet-stream; name="invoice.pdf.exe"
+Content-Disposition: attachment; filename="invoice.pdf.exe"
+Content-Transfer-Encoding: base64
+
+TVoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+--BOUND1
+Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document; name="=?utf-8?B?0J7RgtGH0ZHRgi5kb2N4?="
+Content-Disposition: attachment; filename*=utf-8''%D0%9E%D1%82%D1%87%D1%91%D1%82.docx
+Content-Transfer-Encoding: base64
+
+UEsDBBQAAAAAAAAAAAAAAAAAAAAAAAAAAAATAAAAd29yZC92YmFQcm9qZWN0LmJpbgAAAAA=
+--BOUND1--
