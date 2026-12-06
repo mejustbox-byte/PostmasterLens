@@ -2135,9 +2135,9 @@ function Invoke-HeadlessHunt([string]$srv, [int]$days, [bool]$https, $internal, 
     Connect-Exchange $srv '' '' $null $https
     if (-not @($internal).Count) { $internal = @($script:St.Accepted) }
     $prot = @(@($internal) + @($partners) | Where-Object { $_ } | Sort-Object -Unique)
-    $cache = @()
+    $cache = @(); $script:hc = @(); $script:hs = $null
     & $step 'track' 'Журнал доставки' { $script:hc = @(Get-Track @{ Start = $start; End = $end } @('RECEIVE', 'DELIVER', 'SEND', 'FAIL')); @() }
-    $cache = @($script:hc)
+    $cache = @($script:hc | Where-Object { $null -ne $_ })
     if ($cache.Count -and @($internal).Count) {
         $hours = [Math]::Max(1, [Math]::Min(24, [int]($days * 12)))
         & $step 'hunt_campaigns' 'Кампании' { Find-Campaigns $cache $internal 10 | ForEach-Object { $_ | Add-Member -NotePropertyName Оценка -NotePropertyValue $(if ($_.Доменов -le 2 -and $_.Получателей -ge 20) { 'ВНИМАНИЕ' } else { '' }) -PassThru } }
