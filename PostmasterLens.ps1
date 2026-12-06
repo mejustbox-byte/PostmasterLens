@@ -14,6 +14,11 @@
     - поиск по нескольким ящикам, копирование найденного в ящик-доказательство,
       удаление фишинга с обязательной копией;
     - журналы аудита администраторов и доступа к ящикам.
+  Версия 2.0 добавляет: аудит закрепления (правила транспорта, коннекторы, журналирование, роли,
+  пересылка, правила входящих всей организации), снимки конфигурации и сравнение, готовые правила по
+  журналу аудита админов, постоянный список IOC, глубокий разбор вложений (архив в архиве, ISO, OneNote,
+  HTML-smuggling, QR-письма, пароль в тексте, YARA), отчёт по инциденту, охоту по расписанию для SIEM,
+  проверку версии Exchange и защиты (Extended Protection, AMSI, сертификаты), хэш-цепочку протокола.
 
   Запуск:          PostmasterLens.cmd
                    или: powershell -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1
@@ -23,6 +28,8 @@
                    (без Exchange: окно заполняется вымышленными данными, каждая вкладка сохраняется в PNG)
   Анализ письма:   powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\письмо.eml -Internal contoso.kz
                    (без окна; код выхода: 0 OK, 2 ВНИМАНИЕ, 3 РИСК, 1 ошибка)
+  Охота по расписанию: powershell -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -Hunt -Server mail01.contoso.kz -Days 1
+                   (без окна, под текущей учёткой Windows / gMSA; CSV, HTML, JSONL и CEF для SIEM; коды выхода те же)
 
   Пароль нигде не сохраняется. Все действия пишутся в протокол Документы\PostmasterLens\log_ггггММдд.txt,
   все результаты автоматически сохраняются в CSV там же. Файл хранить в UTF-8 с BOM.
@@ -32,11 +39,22 @@ param(
     [string]$Screenshots,
     [string]$AnalyzeEml,
     [string]$Internal = '',
-    [string]$Partners = ''
+    [string]$Partners = '',
+    [switch]$Hunt,
+    [string]$Server = '',
+    [int]$Days = 1,
+    [switch]$Https,
+    [string]$Trusted = '',
+    [switch]$InboxRules,
+    [int]$RulesLimit = 500,
+    [string]$ResultDir = '',
+    [string]$WatchList = '',
+    [string]$YaraExe = '',
+    [string]$YaraRules = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$script:Version = '1.0'
+$script:Version = '2.0'
 $script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
 try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }
 $script:Latin1 = [System.Text.Encoding]::GetEncoding(28591)
@@ -44,9 +62,13 @@ $script:Latin1 = [System.Text.Encoding]::GetEncoding(28591)
 $script:ShotDir = $Screenshots
 $script:OutDir = if ($SelfTest -or $Screenshots) { Join-Path ([IO.Path]::GetTempPath()) 'PostmasterLens-selftest' }
                  else { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PostmasterLens' }
+if ($ResultDir -and -not $SelfTest -and -not $Screenshots) { $script:OutDir = $ResultDir }
 New-Item -ItemType Directory -Path $script:OutDir -Force | Out-Null
 $script:LogFile = Join-Path $script:OutDir ('log_{0}.txt' -f (Get-Date).ToString('yyyyMMdd'))
 $script:SettingsFile = Join-Path $script:OutDir 'settings.json'
+$script:WatchFile = if ($WatchList) { $WatchList } else { Join-Path $script:OutDir 'ioc_watchlist.csv' }
+$script:SnapDir = Join-Path $script:OutDir 'snapshots'
+$script:LogPrev = $null
 $script:UI = @{}
 $script:Busy = $null
 
@@ -58,6 +80,7 @@ $script:St = @{
     Cache = @(); CacheStart = $null; CacheEnd = $null
     ExportName = ''; ExportFile = ''
     MailRaw = ''; MailFromFile = $false; MailIocs = @()
+    Trusted = ''; YaraExe = $YaraExe; YaraRules = $YaraRules; RulesLimit = $RulesLimit; ConfigState = $null
 }
 
 # Опасные расширения вложений
@@ -80,11 +103,68 @@ function Set-Status([string]$t) {
     if ($script:UI.Status) { $script:UI.Status.Text = $t; Pump }
 }
 
+# Протокол защищён хэш-цепочкой: каждая строка заканчивается меткой «  #<16 hex>» = SHA256(метка предыдущей строки | строка).
+# Изменение, удаление или вставка строки в середине протокола обнаруживается кнопкой «Проверить целостность протокола».
+function Get-ChainHash([string]$prev, [string]$line) {
+    $h = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $b = $h.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($prev + '|' + $line))
+        return ([BitConverter]::ToString($b, 0, 8)).Replace('-', '').ToLowerInvariant()
+    } finally { $h.Dispose() }
+}
+
+function Get-LogLastHash([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return '' }
+    $last = ''
+    foreach ($l in [IO.File]::ReadAllLines($file, [System.Text.Encoding]::UTF8)) {
+        if ($l -match '  #([0-9a-f]{16})$') { $last = $Matches[1] }
+    }
+    return $last
+}
+
 function Write-AppLog([string]$msg) {
     $who = if ($script:St.User) { $script:St.User } else { '-' }
+    $msg = $msg -replace "\r?\n", ' ¶ '
     $line = '{0:dd.MM.yyyy HH:mm:ss}  {1}  {2}' -f (Get-Date), $who, $msg
-    try { Add-Content -Path $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    try {
+        if ($null -eq $script:LogPrev) { $script:LogPrev = Get-LogLastHash $script:LogFile }
+        $hash = Get-ChainHash $script:LogPrev $line
+        Add-Content -Path $script:LogFile -Value ($line + '  #' + $hash) -Encoding UTF8
+        $script:LogPrev = $hash
+    } catch { }
     if ($script:UI.Log) { $script:UI.Log.AppendText($line + [Environment]::NewLine) }
+}
+
+function Test-LogChain([string]$file) {
+    $r = [ordered]@{ Оценка = ''; Файл = $file; Записей = 0; 'С меткой' = 0; 'Без метки' = 0; Нарушение = ''; 'Последняя метка' = '' }
+    if (-not (Test-Path -LiteralPath $file)) { $r.Оценка = 'нет доступа'; $r.Нарушение = 'файл не найден'; return [pscustomobject]$r }
+    $prev = ''; $n = 0
+    foreach ($l in [IO.File]::ReadAllLines($file, [System.Text.Encoding]::UTF8)) {
+        $n++
+        if (-not $l) { continue }
+        $r.Записей++
+        if ($l -match '^(.*)  #([0-9a-f]{16})$') {
+            $body = $Matches[1]; $mark = $Matches[2]
+            if ((Get-ChainHash $prev $body) -ne $mark -and -not $r.Нарушение) { $r.Нарушение = "строка ${n}: запись изменена, удалена или вставлена" }
+            $prev = $mark; $r.'С меткой'++; $r.'Последняя метка' = $mark
+        } else { $r.'Без метки'++ }
+    }
+    $r.Оценка = if ($r.Нарушение) { 'РИСК' } elseif ($r.'Без метки') { 'ВНИМАНИЕ' } else { 'OK' }
+    return [pscustomobject]$r
+}
+
+function Get-RiskRank([string]$v) { if ($v -like 'РИСК*') { 2 } elseif ($v -like 'ВНИМАНИЕ*') { 1 } else { 0 } }
+
+# доверенные учётки (ОИБ, служебные): сравнение по полному имени или по последней части (DOMAIN\login, domain/Users/login)
+function Test-Trusted([string]$who, $trusted) {
+    if (-not $who) { return $false }
+    $w = $who.ToLowerInvariant(); $leaf = ($w -split '[\\/]')[-1]
+    foreach ($t in @($trusted)) {
+        if (-not $t) { continue }
+        $tl = ([string]$t).ToLowerInvariant(); $tleaf = ($tl -split '[\\/]')[-1]
+        if ($w -eq $tl -or $leaf -eq $tleaf) { return $true }
+    }
+    return $false
 }
 
 function Get-MailDomain([string]$a) {
@@ -523,6 +603,7 @@ function Find-Failures($rows, $internal) {
 #  IOC
 # ================================================================
 function Get-IocType([string]$v) {
+    if ($v -match '^[0-9a-f]{64}$') { return 'SHA256' }
     if ($v -match '^<[^<>\s]+>$') { return 'MessageId' }
     if ($v -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') { return 'Email' }
     if ($v -match '^\d{1,3}(\.\d{1,3}){3}$') { return 'IP' }
@@ -553,6 +634,7 @@ function Find-Ioc($rows, $iocs) {
             'Domain' { $dm[$i.Value] = 1 }
             'IP' { $ip[$i.Value] = 1 }
             'MessageId' { $mi[$i.Value.Trim('<', '>').ToLowerInvariant()] = 1 }
+            'SHA256' { }
             default { $subj += $i.Value }
         }
     }
@@ -582,6 +664,63 @@ function Find-Ioc($rows, $iocs) {
         }
     }
     return $out.ToArray()
+}
+
+
+# ---------- постоянный список IOC (ioc_watchlist.csv) ----------
+function Get-Watchlist([string]$file = $script:WatchFile) {
+    if (-not (Test-Path -LiteralPath $file)) { return @() }
+    return @(Import-Csv -LiteralPath $file -Delimiter ';' -Encoding UTF8 | Where-Object { $_.Значение })
+}
+
+# все IOC списка в виде @{Value; Type}; -NoHash — без SHA256 (для журнала доставки)
+function Get-WatchIocs([switch]$NoHash, [string]$file = $script:WatchFile) {
+    @(Get-Watchlist $file | Where-Object { -not ($NoHash -and $_.Тип -eq 'SHA256') } | ForEach-Object { [pscustomobject]@{ Value = [string]$_.Значение; Type = [string]$_.Тип } })
+}
+
+function Add-ToWatchlist($iocs, [string]$source, [string]$comment = '', [string]$file = $script:WatchFile) {
+    $cur = @(Get-Watchlist $file)
+    $seen = @{}
+    foreach ($w in $cur) { $seen[([string]$w.Значение).ToLowerInvariant()] = 1 }
+    $new = New-Object System.Collections.Generic.List[object]
+    foreach ($i in @($iocs)) {
+        if (-not $i -or -not $i.Value) { continue }
+        $k = ([string]$i.Value).ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = 1
+        $new.Add([pscustomobject]@{ Значение = [string]$i.Value; Тип = [string]$i.Type; Источник = $source; Добавлено = (Get-Date).ToString('dd.MM.yyyy HH:mm'); Комментарий = $comment })
+    }
+    if ($new.Count) {
+        @(@($cur) + $new.ToArray()) | Export-Csv -LiteralPath $file -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+        Write-AppLog ("Список IOC: добавлено {0} ({1}): {2}" -f $new.Count, $source, (@($new | ForEach-Object { $_.Значение }) -join ', '))
+    }
+    return $new.Count
+}
+
+# текст файла IOC: строки «значение» или CSV (берётся первый столбец, заголовок пропускается)
+function ConvertFrom-IocFile([string]$text) {
+    $lines = foreach ($l in ($text -split "[\r\n]+")) {
+        $v = $l.Trim()
+        if (-not $v) { continue }
+        if ($v -match '^[^;,\t]+[;,\t]') { $v = ($v -split '[;,\t]')[0].Trim().Trim('"') }
+        if ($v -match '^(значение|value|ioc|indicator)$') { continue }
+        $v
+    }
+    return (ConvertFrom-IocText ($lines -join "`n"))
+}
+
+# совпадение значения со списком: точное или по родительскому домену (для адресов и хостов)
+function Find-WatchMatch([string]$v, [hashtable]$wl) {
+    if (-not $v) { return '' }
+    $k = $v.ToLowerInvariant()
+    if ($wl.ContainsKey($k)) { return $k }
+    $d = if ($k.Contains('@')) { Get-MailDomain $k } elseif ($k -match '^[a-z0-9\-\.]+\.[a-z\-]{2,}$') { $k } else { '' }
+    while ($d) {
+        if ($wl.ContainsKey($d)) { return $d }
+        $i = $d.IndexOf('.'); if ($i -lt 0) { break }; $d = $d.Substring($i + 1)
+        if (-not $d.Contains('.')) { break }
+    }
+    return ''
 }
 
 # ================================================================
@@ -721,6 +860,7 @@ function Get-Magic([byte[]]$b) {
     if ($hex.StartsWith('89504E47')) { return 'PNG' }
     if ($hex.StartsWith('47494638')) { return 'GIF' }
     if ($hex.StartsWith('4D534346')) { return 'CAB' }
+    if ($b.Length -ge 16 -and ([BitConverter]::ToString($b, 0, 16)).Replace('-', '') -eq 'E4525C7B8CD8A74DAEB15378D02996D3') { return 'OneNote' }
     if ($b.Length -gt 0x8006 -and $script:Latin1.GetString($b, 0x8001, 5) -eq 'CD001') { return 'ISO-образ' }
     $head = $script:Latin1.GetString($b, 0, [Math]::Min(1024, $b.Length)).ToLowerInvariant()
     if ($head -match '<svg') { return 'SVG' }
@@ -739,7 +879,11 @@ function Get-ZipEntries([byte[]]$b) {
         $nl = [BitConverter]::ToUInt16($b, $i + 26)
         $xl = [BitConverter]::ToUInt16($b, $i + 28)
         if (($i + 30 + $nl) -gt $b.Length) { break }
-        $out.Add([pscustomobject]@{ Name = [System.Text.Encoding]::UTF8.GetString($b, $i + 30, $nl); Encrypted = [bool]($flags -band 1) })
+        $out.Add([pscustomobject]@{
+                Name = [System.Text.Encoding]::UTF8.GetString($b, $i + 30, $nl); Encrypted = [bool]($flags -band 1)
+                Method = [int][BitConverter]::ToUInt16($b, $i + 8); CSize = [long]$csize; USize = [long][BitConverter]::ToUInt32($b, $i + 22)
+                Offset = [long]($i + 30 + $nl + $xl); Sized = (($flags -band 8) -eq 0)
+            })
         $next = $i + 30 + $nl + $xl
         if (($flags -band 8) -eq 0) { $next += $csize }
         if ($next -le $i) { $next = $i + 4 }
@@ -749,10 +893,128 @@ function Get-ZipEntries([byte[]]$b) {
     return , $out
 }
 
-function Test-Attachment([string]$name, [byte[]]$b) {
+# содержимое файла из zip (без пароля; stored или deflate), не больше $max байт — защита от zip-бомб
+function Expand-ZipEntry([byte[]]$b, $e, [long]$max = 20MB) {
+    if ($e.Encrypted -or -not $e.Sized -or $e.USize -gt $max -or ($e.Offset + $e.CSize) -gt $b.Length -or $e.Name.EndsWith('/')) { return $null }
+    if ($e.Method -eq 0) {
+        $r = New-Object byte[] ([int]$e.CSize)
+        [Array]::Copy($b, [int]$e.Offset, $r, 0, [int]$e.CSize)
+        return , $r
+    }
+    if ($e.Method -ne 8) { return $null }
+    $ms = New-Object System.IO.MemoryStream($b, [int]$e.Offset, [int]$e.CSize)
+    $ds = New-Object System.IO.Compression.DeflateStream($ms, [System.IO.Compression.CompressionMode]::Decompress)
+    $os = New-Object System.IO.MemoryStream
+    try {
+        $buf = New-Object byte[] 65536
+        while (($k = $ds.Read($buf, 0, $buf.Length)) -gt 0) {
+            $os.Write($buf, 0, $k)
+            if ($os.Length -gt $max) { return $null }
+        }
+        return , $os.ToArray()
+    } catch { return $null }
+    finally { $ds.Dispose(); $ms.Dispose(); $os.Dispose() }
+}
+
+# файлы ISO-образа (ISO9660, с Joliet — длинные имена), до 3 уровней папок
+function Get-IsoEntries([byte[]]$b) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $ss = 2048; $root = -1; $joliet = $false
+    for ($sec = 16; $sec -lt 64; $sec++) {
+        $o = $sec * $ss
+        if (($o + $ss) -gt $b.Length) { break }
+        if ($script:Latin1.GetString($b, $o + 1, 5) -ne 'CD001') { break }
+        $t = $b[$o]
+        if ($t -eq 255) { break }
+        if ($t -eq 1 -and $root -lt 0) { $root = $o + 156 }
+        if ($t -eq 2 -and $script:Latin1.GetString($b, $o + 88, 3) -match '^%/[@CE]$') { $root = $o + 156; $joliet = $true }
+    }
+    if ($root -lt 0) { return , $out }
+    $queue = New-Object 'System.Collections.Generic.Queue[object]'
+    $queue.Enqueue(@([long][BitConverter]::ToUInt32($b, $root + 2), [long][BitConverter]::ToUInt32($b, $root + 10), '', 0))
+    $guard = 0
+    while ($queue.Count -and $out.Count -lt 300 -and $guard -lt 100) {
+        $guard++
+        $q = $queue.Dequeue()
+        $p = [long]$q[0] * $ss
+        $stop = [Math]::Min($p + [long]$q[1], [long]$b.Length)
+        while ($p -lt $stop) {
+            $rl = [int]$b[[int]$p]
+            if ($rl -eq 0) { $p = ([long][Math]::Floor($p / $ss) + 1) * $ss; continue }
+            if (($p + 33) -gt $b.Length) { break }
+            $nl = [int]$b[[int]($p + 32)]
+            if (($p + 33 + $nl) -gt $b.Length) { break }
+            if (-not ($nl -eq 1 -and $b[[int]($p + 33)] -le 1)) {
+                $name = if ($joliet) { [System.Text.Encoding]::BigEndianUnicode.GetString($b, [int]($p + 33), $nl) } else { $script:Latin1.GetString($b, [int]($p + 33), $nl) }
+                $name = ($name -replace ';\d+$', '').TrimEnd('.')
+                $full = if ($q[2]) { $q[2] + '/' + $name } else { $name }
+                $lba = [long][BitConverter]::ToUInt32($b, [int]($p + 2)); $len = [long][BitConverter]::ToUInt32($b, [int]($p + 10))
+                if ($b[[int]($p + 25)] -band 2) { if ($q[3] -lt 3) { $queue.Enqueue(@($lba, $len, $full, ($q[3] + 1))) } }
+                else { $out.Add([pscustomobject]@{ Name = $full; Offset = $lba * $ss; Size = $len }) }
+            }
+            $p += $rl
+        }
+    }
+    return , $out
+}
+
+function Get-Slice([byte[]]$b, [long]$off, [long]$len, [long]$max = 20MB) {
+    if ($off -lt 0 -or $len -le 0 -or $len -gt $max -or ($off + $len) -gt $b.Length) { return $null }
+    $r = New-Object byte[] ([int]$len)
+    [Array]::Copy($b, [int]$off, $r, 0, [int]$len)
+    return , $r
+}
+
+# встроенные файлы OneNote (FileDataStoreObject {BDE316E7-2665-4511-A4C4-8D4D0B7A9EAC})
+function Get-OneNoteFiles([byte[]]$b) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $sig = $script:Latin1.GetString([byte[]](0xE7, 0x16, 0xE3, 0xBD, 0x65, 0x26, 0x11, 0x45, 0xA4, 0xC4, 0x8D, 0x4D, 0x0B, 0x7A, 0x9E, 0xAC))
+    $s = $script:Latin1.GetString($b)
+    $i = $s.IndexOf($sig, [StringComparison]::Ordinal)
+    while ($i -ge 0 -and $out.Count -lt 20) {
+        if (($i + 36) -le $b.Length) {
+            $len = [long][BitConverter]::ToUInt64($b, $i + 16)
+            $data = Get-Slice $b ($i + 36) $len
+            if ($null -ne $data) { $out.Add($data) }
+        }
+        if (($i + 16) -ge $s.Length) { break }
+        $i = $s.IndexOf($sig, $i + 16, [StringComparison]::Ordinal)
+    }
+    return , $out
+}
+
+# необязательная проверка YARA: yara.exe и правила задаются в настройках; файл пишется во временную папку и сразу удаляется
+function Invoke-Yara([byte[]]$b) {
+    $exe = $script:St.YaraExe; $rules = $script:St.YaraRules
+    if (-not $exe -or -not $rules -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $rules)) { return @() }
+    $rf = if (Test-Path -LiteralPath $rules -PathType Container) {
+        @(Get-ChildItem -LiteralPath $rules -File | Where-Object { $_.Extension -in '.yar', '.yara' } | Select-Object -First 200 | ForEach-Object { $_.FullName })
+    } else { @($rules) }
+    if (-not $rf.Count) { return @() }
+    $ErrorActionPreference = 'Continue'
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('PML_yara_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $f = Join-Path $dir 'sample.bin'
+    try {
+        [IO.File]::WriteAllBytes($f, $b)
+        $res = @(& $exe -w @rf $f 2>$null)
+        return @($res | ForEach-Object { if ([string]$_ -match '^(\S+)\s') { $Matches[1] } } | Where-Object { $_ } | Sort-Object -Unique)
+    } catch { Write-AppLog "YARA: $($_.Exception.Message)"; return @() }
+    finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-Attachment([string]$name, [byte[]]$b, [int]$depth = 0) {
     $risk = 'OK'; $notes = New-Object System.Collections.Generic.List[string]
     $ext = if ($name -match '\.([^.\\/\s]+)\s*$') { $Matches[1].ToLowerInvariant() } else { '' }
     $magic = Get-Magic $b
+    $archExt = @('zip', 'rar', '7z', 'cab', 'gz', 'tgz', 'tar', 'xz', 'iso', 'img', 'vhd', 'vhdx', 'ace', 'arj')
+    # содержимое вложенного файла: оценка поднимается, в примечания попадает путь внутри
+    $inner = {
+        param([string]$label, [byte[]]$data)
+        $ia = Test-Attachment $label $data ($depth + 1)
+        if ($ia.Оценка -ne 'OK') { $notes.Add("внутри «$label»: $($ia.Примечания)"); return $ia.Оценка }
+        return 'OK'
+    }
     if ($ext -in $script:ExecExt) { $risk = 'РИСК'; $notes.Add("опасное расширение .$ext") }
     elseif ($ext -in $script:WarnExt) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add("расширение .$ext требует проверки") }
     if ($name -match '\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|txt|rtf|zip)\s*\.([a-z0-9]{2,5})\s*$' -and $Matches[2].ToLowerInvariant() -in $script:ExecExt) {
@@ -760,16 +1022,50 @@ function Test-Attachment([string]$name, [byte[]]$b) {
     }
     if ($name -match '[\u202A-\u202E\u2066-\u2069]') { $risk = 'РИСК'; $notes.Add('скрытые символы направления текста (RLO) в имени') }
     if ($name -match '\s{5,}') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('много пробелов в имени (скрытие расширения)') }
-    if ($magic -eq 'EXE/DLL (MZ)' -and $ext -notin @('exe', 'dll', 'scr', 'com', 'sys', 'cpl')) { $risk = 'РИСК'; $notes.Add("исполняемый файл под видом .$ext") }
+    if ($magic -eq 'EXE/DLL (MZ)' -and $ext -notin @('exe', 'dll', 'scr', 'com', 'sys', 'cpl')) { $risk = 'РИСК'; $notes.Add($(if ($ext) { "исполняемый файл под видом .$ext" } else { 'исполняемый файл' })) }
     if ($magic -eq 'LNK (ярлык)' -or $magic -eq 'ISO-образ') { $risk = 'РИСК'; $notes.Add("содержимое: $magic") }
     if ($magic -eq 'ZIP / Office') {
         $ents = Get-ZipEntries $b
+        $isOffice = [bool]@($ents | Where-Object { $_.Name -match '^\[Content_Types\]\.xml$' }).Count
         if (@($ents | Where-Object { $_.Name -match 'vbaProject\.bin$' }).Count) { $risk = 'РИСК'; $notes.Add('Office-документ с макросами (vbaProject.bin)') }
         if (@($ents | Where-Object { $_.Name -match 'oleObject\d*\.bin$|activeX' }).Count) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('внедрённые OLE/ActiveX-объекты') }
-        $inner = @($ents | Where-Object { $_.Name -match '\.([a-z0-9]+)$' -and $Matches[1].ToLowerInvariant() -in $script:ExecExt -and $_.Name -notmatch 'vbaProject\.bin$' } | ForEach-Object { $_.Name })
-        if ($inner.Count) { $risk = 'РИСК'; $notes.Add('внутри архива: ' + (($inner | Select-Object -First 5) -join ', ')) }
+        $exe = @($ents | Where-Object { $_.Name -match '\.([a-z0-9]+)$' -and $Matches[1].ToLowerInvariant() -in $script:ExecExt -and $_.Name -notmatch 'vbaProject\.bin$' } | ForEach-Object { $_.Name })
+        if ($exe.Count) { $risk = 'РИСК'; $notes.Add('внутри архива: ' + (($exe | Select-Object -First 5) -join ', ')) }
         if (@($ents | Where-Object { $_.Encrypted }).Count) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('архив с паролем (антивирус не проверит)') }
-        if ($ents.Count -and $ext -in @('docx', 'xlsx', 'pptx') -and -not @($ents | Where-Object { $_.Name -match '^\[Content_Types\]\.xml$' }).Count) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('расширение Office, но это обычный архив') }
+        if ($ents.Count -and $ext -in @('docx', 'xlsx', 'pptx') -and -not $isOffice) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('расширение Office, но это обычный архив') }
+        if (-not $isOffice) {
+            $nested = @($ents | Where-Object { $_.Name -match '\.([a-z0-9]+)$' -and $Matches[1].ToLowerInvariant() -in $archExt } | ForEach-Object { $_.Name })
+            if ($nested.Count) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('архив в архиве: ' + (($nested | Select-Object -First 3) -join ', ')) }
+            if ($depth -lt 2) {
+                foreach ($e in @($ents | Where-Object { -not $_.Encrypted -and -not $_.Name.EndsWith('/') } | Select-Object -First 30)) {
+                    $data = Expand-ZipEntry $b $e
+                    if ($null -ne $data -and $data.Length) { $risk = Get-MaxRisk $risk (& $inner $e.Name $data) }
+                }
+            }
+        }
+    }
+    if ($magic -eq 'ISO-образ') {
+        $files = Get-IsoEntries $b
+        if ($files.Count) {
+            $notes.Add('в образе: ' + ((@($files | Select-Object -First 8 | ForEach-Object { $_.Name })) -join ', ') + $(if ($files.Count -gt 8) { " и ещё $($files.Count - 8)" } else { '' }))
+            if ($depth -lt 2) {
+                foreach ($fi in @($files | Select-Object -First 30)) {
+                    $data = Get-Slice $b $fi.Offset $fi.Size
+                    if ($null -ne $data) { [void](& $inner $fi.Name $data) }
+                }
+            }
+        }
+    }
+    if ($magic -eq 'OneNote') {
+        $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('документ OneNote (часто используется для доставки вредоносного кода)')
+        $emb = Get-OneNoteFiles $b
+        if ($emb.Count) {
+            $notes.Add("встроенных файлов: $($emb.Count)")
+            if ($depth -lt 2) { $k = 0; foreach ($x in $emb) { $k++; $risk = Get-MaxRisk $risk (& $inner "встроенный файл $k" $x) } }
+        }
+        $u = [System.Text.Encoding]::Unicode.GetString($b)
+        $refs = @([regex]::Matches($u, '(?i)[\w\-]+\.(hta|bat|cmd|vbs|js|wsf|exe|lnk|ps1|scr)\b') | ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 5)
+        if ($refs.Count) { $risk = 'РИСК'; $notes.Add('внутри упоминаются файлы: ' + ($refs -join ', ')) }
     }
     if ($magic -like 'OLE*') {
         $u = [System.Text.Encoding]::Unicode.GetString($b)
@@ -778,8 +1074,18 @@ function Test-Attachment([string]$name, [byte[]]$b) {
     $txt = $null
     if ($magic -in @('PDF', 'HTML', 'SVG', 'RTF') -or $ext -in @('htm', 'html', 'svg', 'shtml', 'rtf')) { $txt = $script:Latin1.GetString($b) }
     if ($magic -eq 'PDF' -and $txt -match '/JavaScript|/JS\b|/Launch|/OpenAction|/EmbeddedFile|/URI') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('PDF с активным содержимым/ссылками (/JavaScript, /OpenAction, /URI...)') }
-    if ($null -ne $txt -and $magic -ne 'PDF' -and $txt -match '(?i)<script|window\.location|atob\(|document\.write|\.submit\(\)|<form') { $risk = 'РИСК'; $notes.Add('HTML/SVG со скриптом или формой (HTML-smuggling / фишинговая форма)') }
+    if ($null -ne $txt -and $magic -ne 'PDF') {
+        if ($txt -match '(?i)<script|window\.location|atob\(|document\.write|\.submit\(\)|<form') { $risk = 'РИСК'; $notes.Add('HTML/SVG со скриптом или формой (HTML-smuggling / фишинговая форма)') }
+        if ($txt -match '[A-Za-z0-9+/]{4000,}') {
+            $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $notes.Add('большой блок base64 внутри')
+            if ($txt -match '(?i)new\s+Blob|createObjectURL|msSaveOrOpenBlob|download\s*=') { $risk = 'РИСК'; $notes.Add('файл собирается в браузере из base64 (HTML-smuggling)') }
+        }
+    }
     if ($null -ne $txt -and ($magic -eq 'RTF' -or $ext -eq 'rtf') -and $txt -match '\\objdata|\\objupdate|\\objocx') { $risk = 'РИСК'; $notes.Add('RTF со встроенным объектом (эксплойт)') }
+    if ($depth -le 1 -and $script:St.YaraExe) {
+        $hits = @(Invoke-Yara $b)
+        if ($hits.Count) { $risk = 'РИСК'; $notes.Add('YARA: ' + ($hits -join ', ')) }
+    }
     if (-not $notes.Count) { $notes.Add('признаков не найдено') }
     [pscustomobject]@{ Имя = $name; Размер = $b.Length; SHA256 = (Get-Sha256Bytes $b); Тип = $magic; Оценка = $risk; Примечания = ($notes -join '; ') }
 }
@@ -801,7 +1107,7 @@ function ConvertTo-Dto([string]$s) {
     return $null
 }
 
-function Get-MailAnalysis([string]$raw, $internal, $partners) {
+function Get-MailAnalysis([string]$raw, $internal, $partners, $watch = @()) {
     $rows = New-Object System.Collections.Generic.List[object]
     $iocs = New-Object 'System.Collections.Generic.HashSet[string]'
     $protected = @(@($internal) + @($partners) | Where-Object { $_ } | Sort-Object -Unique)
@@ -902,9 +1208,11 @@ function Get-MailAnalysis([string]$raw, $internal, $partners) {
     # --- тела и ссылки
     $texts = New-Object System.Collections.Generic.List[string]
     $atts = New-Object System.Collections.Generic.List[object]
+    $imgs = 0
     for ($i = 0; $i -lt $parts.Count; $i++) {
         $p = $parts[$i]
         $ct = Get-H $p.Headers 'Content-Type'
+        if ($ct -match '(?i)^\s*image/') { $imgs++ }
         $fn = Get-PartFileName $p
         if ($fn -or (Get-H $p.Headers 'Content-Disposition') -match '(?i)^\s*attachment') {
             if (-not $fn) { $fn = "(без имени, часть $i)" }
@@ -948,6 +1256,33 @@ function Get-MailAnalysis([string]$raw, $internal, $partners) {
         $ha = Get-H $hdr 'X-MS-Has-Attach'
         $note = if ($parts.Count -le 1 -and $ha -match 'yes') { 'есть вложения, но вставлены только заголовки: откройте полный .eml (Outlook: Файл - Сохранить как)' } else { 'вложений нет' }
         & $add 'Вложения' '-' $note ''
+    }
+
+    foreach ($a in $atts) { [void]$iocs.Add(([string]$a.SHA256).ToLowerInvariant()) }
+
+    # --- письмо-картинка (QR-фишинг) и пароль к архиву в тексте
+    $plain = (($allText -replace '(?is)<(style|script)[^>]*>.*?</\1>', ' ' -replace '<[^>]+>', ' ' -replace '&nbsp;', ' ') -replace '\s+', ' ').Trim()
+    if ($imgs -ge 1 -and $parts.Count -gt 1 -and $plain.Length -lt 60) {
+        & $add 'Проверки' 'Письмо-картинка' "текста почти нет ($($plain.Length) симв.), изображений: $imgs. Так прячут QR-код со ссылкой (QR-фишинг): ссылку из QR-кода проверьте отдельно, не с телефона пользователя" 'ВНИМАНИЕ'
+    }
+    $encArc = @($atts | Where-Object { $_.Примечания -match 'архив с паролем' })
+    if ($encArc.Count -and $plain -match '(?i)(парол|password|passwd|pwd\b|пасс?ворд|код\s+(к|для|от)\s+архив)') {
+        & $add 'Проверки' 'Пароль в тексте' "архив с паролем ($($encArc[0].Имя)), а пароль прислан в этом же письме: так обходят антивирус" 'РИСК'
+    }
+
+    # --- постоянный список IOC
+    if (@($watch).Count) {
+        $wl = @{}
+        foreach ($w in @($watch)) { if ($w.Value -and $w.Type -ne 'Тема') { $wl[([string]$w.Value).ToLowerInvariant()] = 1 } }
+        $seen = @{}
+        foreach ($v in @(@($iocs) + @($fromDom))) {
+            $m = Find-WatchMatch $v $wl
+            if ($m -and -not $seen.ContainsKey($m)) { $seen[$m] = 1; & $add 'Список IOC' $v "совпадает с IOC из списка: $m" 'РИСК' }
+        }
+        $subjText = Decode-MimeWords (Get-H $hdr 'Subject')
+        foreach ($w in @($watch | Where-Object { $_.Type -eq 'Тема' -and $_.Value })) {
+            if ($subjText.IndexOf([string]$w.Value, [StringComparison]::OrdinalIgnoreCase) -ge 0) { & $add 'Список IOC' 'Subject' "тема содержит IOC из списка: $($w.Value)" 'РИСК' }
+        }
     }
 
     # --- итог
@@ -1039,6 +1374,27 @@ function Find-ForwardingMailboxes($internal) {
         } | Sort-Object -Property 'Оценка' -Descending)
 }
 
+# Правило входящих -> данные для оценки (общие для проверки ящика, охвата всей организации и снимков)
+function ConvertTo-RuleData($r) {
+    @{
+        Name = [string]$r.Name; Enabled = [string]$r.Enabled
+        Forward = @(@($r.ForwardTo) + @($r.ForwardAsAttachmentTo) + @($r.RedirectTo) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        DeleteMessage = [string]$r.DeleteMessage; MoveToFolder = [string]$r.MoveToFolder; MarkAsRead = [string]$r.MarkAsRead
+        _Description = (([string]$r.Description) -replace '\s+', ' ').Trim()
+    }
+}
+
+function Get-InboxRuleRisk([hashtable]$d) {
+    $risk = 'OK'; $why = @()
+    $fwd = @($d.Forward | Where-Object { $_ })
+    if ($fwd.Count) { $risk = 'РИСК'; $why += 'пересылка: ' + ($fwd -join ', ') }
+    if ($d.DeleteMessage -eq 'True') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += 'удаляет письма' }
+    if ($d.MoveToFolder -match 'RSS|Архив|Archive|Удал|Deleted|Conversation History|Журнал|Junk|Нежелат') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += "перемещает в $($d.MoveToFolder)" }
+    if ($d.MarkAsRead -eq 'True' -and $why.Count) { $why += 'помечает прочитанным' }
+    if ($d.Name -match '^[\W_]{0,3}$') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += 'подозрительное имя правила' }
+    return @{ Risk = $risk; Why = $why }
+}
+
 function Test-MailboxCompromise([string]$id, $internal) {
     $out = New-Object System.Collections.Generic.List[object]
     $add = { param($chk, $obj, $det, $risk) $out.Add([pscustomobject]@{ Ящик = $id; Проверка = $chk; Объект = [string]$obj; Детали = [string]$det; Оценка = $risk }) }
@@ -1058,16 +1414,10 @@ function Test-MailboxCompromise([string]$id, $internal) {
             $rules = @(Get-InboxRule -Mailbox $id)
             if (-not $rules.Count) { & $add 'Правила входящих' '-' 'правил нет' 'OK' }
             foreach ($r in $rules) {
-                $risk = 'OK'; $why = @()
-                $fwd = @(@($r.ForwardTo) + @($r.ForwardAsAttachmentTo) + @($r.RedirectTo) | Where-Object { $_ } | ForEach-Object { [string]$_ })
-                if ($fwd.Count) { $risk = 'РИСК'; $why += 'пересылка: ' + ($fwd -join ', ') }
-                if ($r.DeleteMessage -eq $true) { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += 'удаляет письма' }
-                if ([string]$r.MoveToFolder -match 'RSS|Архив|Archive|Удал|Deleted|Conversation History|Журнал|Junk|Нежелат') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += "перемещает в $($r.MoveToFolder)" }
-                if ($r.MarkAsRead -eq $true -and $why.Count) { $why += 'помечает прочитанным' }
-                if ([string]$r.Name -match '^[\W_]{0,3}$') { $risk = Get-MaxRisk $risk 'ВНИМАНИЕ'; $why += 'подозрительное имя правила' }
-                $why += ('включено: ' + $r.Enabled)
-                $desc = ([string]$r.Description) -replace '\s+', ' '
-                & $add 'Правило входящих' $r.Name (($why + $desc) -join ' | ') $risk
+                $d = ConvertTo-RuleData $r
+                $rr = Get-InboxRuleRisk $d
+                $why = @($rr.Why) + ('включено: ' + $r.Enabled)
+                & $add 'Правило входящих' $r.Name (($why + $d._Description) -join ' | ') $rr.Risk
             }
         } catch { & $add 'Правила входящих' '-' $_.Exception.Message 'нет доступа' }
     } else { & $add 'Правила входящих' '-' 'нет командлета Get-InboxRule' 'нет доступа' }
@@ -1092,18 +1442,123 @@ function Test-MailboxCompromise([string]$id, $internal) {
 # ================================================================
 #  АУДИТ
 # ================================================================
-function Find-AdminAudit([datetime]$start, [datetime]$end, [string]$cmdlets, [string]$users) {
+function Get-AdminAuditEntries([datetime]$start, [datetime]$end, [string]$cmdlets, [string]$users) {
     if (-not (Has-Cmd 'Search-AdminAuditLog')) { throw 'Нет роли Audit Logs (Search-AdminAuditLog недоступен).' }
     $p = @{ StartDate = $start; EndDate = $end; ResultSize = 5000 }
     if ($cmdlets) { $p.Cmdlets = @(Split-Items $cmdlets) }
     if ($users) { $p.UserIds = @(Split-Items $users) }
     Write-AppLog ('Search-AdminAuditLog ' + (Format-Params $p))
     return @(Search-AdminAuditLog @p | ForEach-Object {
+            $pr = [ordered]@{}
+            foreach ($cp in @($_.CmdletParameters)) { if ($cp -and $cp.Name) { $pr[[string]$cp.Name] = [string]$cp.Value } }
             [pscustomobject]@{
-                Время = $(if ($_.RunDate) { [datetime]$_.RunDate } else { $null }); Кто = [string]$_.Caller; Командлет = [string]$_.CmdletName
-                Объект = [string]$_.ObjectModified; Параметры = (@($_.CmdletParameters | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) -join '; ')
-                Успех = [string]$_.Succeeded; Ошибка = [string]$_.Error
+                Time = $(if ($_.RunDate) { [datetime]$_.RunDate } else { $null }); Caller = [string]$_.Caller; Cmdlet = [string]$_.CmdletName
+                Object = [string]$_.ObjectModified; Params = $pr; Succeeded = [string]$_.Succeeded; Error = [string]$_.Error
             } })
+}
+
+function Format-AuditParams($p) { (@($p.Keys | ForEach-Object { '{0}={1}' -f $_, $p[$_] }) -join '; ') }
+
+function ConvertTo-AuditRow($e) {
+    [pscustomobject]@{ Время = $e.Time; Кто = $e.Caller; Командлет = $e.Cmdlet; Объект = $e.Object; Параметры = (Format-AuditParams $e.Params); Успех = $e.Succeeded; Ошибка = $e.Error }
+}
+
+function Find-AdminAudit([datetime]$start, [datetime]$end, [string]$cmdlets, [string]$users) {
+    @(Get-AdminAuditEntries $start $end $cmdlets $users | ForEach-Object { ConvertTo-AuditRow $_ })
+}
+
+# Готовые правила по журналу аудита администраторов: утечка (выгрузки), закрепление (пересылка, правила, роли),
+# сокрытие следов (отключение аудита, AMSI). Доверенные учётки (ОИБ) не поднимают оценку выгрузок и поиска.
+function Find-SuspiciousAdmin($entries, $internal, $trusted, [int]$workFrom = 8, [int]$workTo = 19) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $powerRoles = 'ApplicationImpersonation|Mailbox Import Export|Organization Management|Discovery Management|Mailbox Search|Role Management|Security Administrator|Recipient Management'
+    foreach ($e in @($entries)) {
+        $c = [string]$e.Cmdlet; $p = $e.Params
+        $all = Format-AuditParams $p
+        $tr = Test-Trusted $e.Caller $trusted
+        $st = @{ Risk = $null; Why = New-Object System.Collections.Generic.List[string] }
+        $up = { param($r, $w) if ($null -eq $st.Risk) { $st.Risk = $r } else { $st.Risk = Get-MaxRisk $st.Risk $r }; $st.Why.Add($w) }
+        $pv = { param($n) if ($p.Contains($n)) { [string]$p[$n] } else { '' } }
+        $extAddr = { param($v) @(($v -split '[,;]') | ForEach-Object { ($_ -replace '(?i)^\s*smtp:', '').Trim().Trim('"') } | Where-Object { $_ -match '@' -and -not (Test-Internal (Get-MailDomain $_) $internal) }) }
+
+        if ($c -eq 'New-MailboxExportRequest') {
+            if ($tr) { & $up 'OK' 'выгрузка в PST доверенной учёткой' } else { & $up 'РИСК' ('выгрузка ящика в PST не доверенной учёткой — возможна утечка; файл: ' + (& $pv 'FilePath')) }
+        } elseif ($c -eq 'New-MailboxImportRequest') {
+            & $up $(if ($tr) { 'OK' } else { 'ВНИМАНИЕ' }) 'импорт PST в ящик'
+        } elseif ($c -eq 'Search-Mailbox') {
+            if ($p.Contains('DeleteContent')) { & $up $(if ($tr) { 'OK' } else { 'РИСК' }) 'удаление писем из ящиков (Search-Mailbox -DeleteContent)' }
+            elseif ($p.Contains('TargetMailbox')) { & $up $(if ($tr) { 'OK' } else { 'ВНИМАНИЕ' }) ('копирование писем из ящиков в ' + (& $pv 'TargetMailbox')) }
+        } elseif ($c -in 'New-MailboxSearch', 'Start-MailboxSearch', 'New-ComplianceSearch') {
+            if (-not $tr) { & $up 'ВНИМАНИЕ' 'поиск по содержимому ящиков (eDiscovery) не доверенной учёткой' }
+        } elseif ($c -eq 'Add-MailboxPermission') {
+            if ((& $pv 'AccessRights') -match 'FullAccess') { & $up 'ВНИМАНИЕ' ('полный доступ к ящику для ' + (& $pv 'User')) }
+        } elseif ($c -eq 'Add-ADPermission') {
+            if ((& $pv 'ExtendedRights') -match 'Send-As|Receive-As') { & $up 'ВНИМАНИЕ' ('право ' + (& $pv 'ExtendedRights') + ' для ' + (& $pv 'User')) }
+        } elseif ($c -eq 'Add-RecipientPermission') {
+            & $up 'ВНИМАНИЕ' ('право «Отправить как» для ' + (& $pv 'Trustee'))
+        } elseif ($c -eq 'Add-MailboxFolderPermission') {
+            & $up 'ВНИМАНИЕ' ('доступ к папке чужого ящика для ' + (& $pv 'User'))
+        } elseif ($c -eq 'Set-Mailbox') {
+            $fs = & $pv 'ForwardingSmtpAddress'
+            if ($fs) { $x = @(& $extAddr $fs); & $up $(if ($x.Count) { 'РИСК' } else { 'ВНИМАНИЕ' }) ("пересылка ящика на $fs" + $(if ($x.Count) { ' (внешний адрес)' } else { '' })) }
+            if (& $pv 'ForwardingAddress') { & $up 'ВНИМАНИЕ' ('пересылка ящика на объект ' + (& $pv 'ForwardingAddress')) }
+            if ((& $pv 'AuditEnabled') -match '^(False|\$false|0)$') { & $up 'РИСК' 'отключён аудит ящика' }
+        } elseif ($c -in 'New-InboxRule', 'Set-InboxRule') {
+            $fw = ((& $pv 'ForwardTo') + ' ' + (& $pv 'RedirectTo') + ' ' + (& $pv 'ForwardAsAttachmentTo')).Trim()
+            if ($fw) { & $up 'РИСК' "правило входящих с пересылкой создано через администратора: $fw" }
+            elseif ((& $pv 'DeleteMessage') -match 'True') { & $up 'ВНИМАНИЕ' 'правило входящих удаляет письма (создано через администратора)' }
+            else { & $up 'ВНИМАНИЕ' 'правило входящих в чужом ящике (создано через администратора)' }
+        } elseif ($c -in 'New-TransportRule', 'Set-TransportRule') {
+            $rc = ((& $pv 'BlindCopyTo') + ';' + (& $pv 'RedirectMessageTo') + ';' + (& $pv 'CopyTo') + ';' + (& $pv 'AddToRecipients')).Trim(';')
+            if ($rc) { $x = @(& $extAddr $rc); & $up $(if ($x.Count) { 'РИСК' } else { 'ВНИМАНИЕ' }) ("правило транспорта копирует/перенаправляет письма: $rc") }
+            if ((& $pv 'SetSCL') -eq '-1') { & $up 'ВНИМАНИЕ' 'правило транспорта отключает антиспам (SCL -1)' }
+            if ((& $pv 'DeleteMessage') -match 'True') { & $up 'ВНИМАНИЕ' 'правило транспорта удаляет письма' }
+            if ($null -eq $st.Risk) { & $up 'ВНИМАНИЕ' 'изменение правил транспорта' }
+        } elseif ($c -in 'Disable-TransportRule', 'Remove-TransportRule') {
+            & $up 'ВНИМАНИЕ' 'отключение или удаление правила транспорта (защита могла быть снята)'
+        } elseif ($c -in 'New-JournalRule', 'Set-JournalRule', 'Enable-JournalRule') {
+            $ja = & $pv 'JournalEmailAddress'
+            $x = @(& $extAddr $ja)
+            if (-not $ja) { & $up 'ВНИМАНИЕ' 'изменение правила журналирования' }
+            else { & $up $(if ($x.Count) { 'РИСК' } else { 'ВНИМАНИЕ' }) ("журналирование: копии писем на $ja") }
+        } elseif ($c -eq 'Set-TransportConfig') {
+            if ($p.Contains('JournalingReportNdrTo')) { & $up 'ВНИМАНИЕ' ('JournalingReportNdrTo = ' + (& $pv 'JournalingReportNdrTo')) }
+        } elseif ($c -in 'New-SendConnector', 'Set-SendConnector') {
+            if (& $pv 'SmartHosts') { & $up 'РИСК' ('исходящая почта через smart host ' + (& $pv 'SmartHosts')) } else { & $up 'ВНИМАНИЕ' 'изменение маршрута исходящей почты' }
+        } elseif ($c -in 'New-ReceiveConnector', 'Set-ReceiveConnector') {
+            if ($all -match 'ExternalAuthoritative') { & $up 'РИСК' 'коннектор приёма с ExternalAuthoritative: письма извне считаются внутренними' }
+            elseif ($all -match 'AnonymousUsers') { & $up 'ВНИМАНИЕ' 'коннектор приёма для анонимных отправителей' }
+        } elseif ($c -eq 'Set-RemoteDomain') {
+            if ((& $pv 'AutoForwardEnabled') -match 'True') { & $up 'ВНИМАНИЕ' ('разрешена автопересылка наружу для ' + $e.Object) }
+        } elseif ($c -in 'New-ManagementRoleAssignment', 'Set-ManagementRoleAssignment', 'Add-RoleGroupMember', 'Update-RoleGroupMember', 'New-RoleGroup') {
+            if (($all + ' ' + $e.Object) -match $powerRoles) { & $up 'РИСК' 'выдача мощной роли RBAC' } else { & $up 'ВНИМАНИЕ' 'изменение прав RBAC' }
+        } elseif ($c -in 'New-ManagementRole', 'Add-ManagementRoleEntry') {
+            & $up 'ВНИМАНИЕ' 'создание или расширение роли RBAC'
+        } elseif ($c -eq 'Set-AdminAuditLogConfig') {
+            if ((& $pv 'AdminAuditLogEnabled') -match 'False') { & $up 'РИСК' 'отключён журнал аудита администраторов' } else { & $up 'ВНИМАНИЕ' 'изменение настроек аудита администраторов' }
+        } elseif ($c -eq 'Set-MailboxAuditBypassAssociation') {
+            if ((& $pv 'AuditBypassEnabled') -match 'True') { & $up 'РИСК' 'учётке разрешено работать с ящиками без аудита' }
+        } elseif ($c -eq 'Set-OrganizationConfig') {
+            if ((& $pv 'AuditDisabled') -match 'True') { & $up 'РИСК' 'аудит ящиков отключён для всей организации' }
+        } elseif ($c -in 'New-SettingOverride', 'Set-SettingOverride') {
+            if ($all -match '(?i)amsi|HttpRequestFiltering|Enabled\s*=\s*False') { & $up 'РИСК' 'переопределение настроек: возможно отключение AMSI' } else { & $up 'ВНИМАНИЕ' 'переопределение настроек Exchange' }
+        }
+        if ($null -eq $st.Risk) { continue }
+
+        if ($null -ne $e.Time) {
+            $t = [datetime]$e.Time
+            if ($t.Hour -lt $workFrom -or $t.Hour -ge $workTo -or $t.DayOfWeek -eq 'Saturday' -or $t.DayOfWeek -eq 'Sunday') {
+                $st.Why.Add('нерабочее время')
+                if ($st.Risk -eq 'OK') { $st.Risk = 'ВНИМАНИЕ' }
+            }
+        }
+        if ($e.Succeeded -eq 'False') { $st.Why.Add('команда завершилась ошибкой') }
+        $out.Add([pscustomobject]@{
+                Оценка = $st.Risk; Время = $e.Time; Кто = $e.Caller; Командлет = $c; Объект = $e.Object
+                Причина = ($st.Why -join '; '); Параметры = $all
+            })
+    }
+    return @($out | Sort-Object @{ Expression = { Get-RiskRank $_.Оценка }; Descending = $true }, @{ Expression = { $_.Время }; Descending = $true })
 }
 
 function Find-MailboxAudit([datetime]$start, [datetime]$end, [string]$mbx, [bool]$foreignOnly) {
@@ -1117,6 +1572,299 @@ function Find-MailboxAudit([datetime]$start, [datetime]$end, [string]$mbx, [bool
                 'Тип входа' = [string]$_.LogonType; Кто = [string]$_.LogonUserDisplayName; IP = [string]$_.ClientIPAddress; Клиент = [string]$_.ClientInfoString
                 Папка = [string]$_.FolderPathName; Тема = (([string]$_.ItemSubject) + ' ' + (@($_.SourceItemSubjectsList) -join '; ')).Trim(); Куда = [string]$_.DestFolderPathName
             } })
+}
+
+# ================================================================
+#  ЗАКРЕПЛЕНИЕ И КОНФИГУРАЦИЯ EXCHANGE, СНИМКИ СОСТОЯНИЯ
+# ================================================================
+# Объект состояния: Категория, Ключ, Значение (строка для сравнения снимков), Data (поля для оценки).
+# Поля Data, начинающиеся с «_», в Значение не входят (дата изменения, описание).
+$script:DefaultRoleAssignees = @('Hygiene Management', 'Discovery Management', 'Organization Management')
+$script:HotCats = @('Правило транспорта', 'Правило журналирования', 'Коннектор отправки', 'Назначение роли', 'Пересылка ящика', 'Правило входящих', 'Переопределение настроек')
+
+function Format-StateValue([hashtable]$d) {
+    (@($d.Keys | Where-Object { -not ([string]$_).StartsWith('_') } | Sort-Object | ForEach-Object {
+                $v = $d[$_]
+                if ($v -is [datetime]) { $v = $v.ToString('yyyy-MM-dd HH:mm') }
+                elseif (($v -is [System.Collections.IEnumerable]) -and -not ($v -is [string])) { $v = (@($v | ForEach-Object { [string]$_ } | Sort-Object)) -join ',' }
+                '{0}={1}' -f $_, $v
+            }) -join '; ')
+}
+
+function New-StateItem([string]$cat, [string]$key, [hashtable]$data) {
+    [pscustomobject]@{ Категория = $cat; Ключ = $key; Значение = (Format-StateValue $data); Data = $data }
+}
+
+function Get-AddrList($v) { @(@($v) | Where-Object { $_ } | ForEach-Object { (([string]$_) -replace '(?i)^smtp:', '').Trim() } | Where-Object { $_ }) }
+
+function Get-ConfigState([bool]$withRules = $false, [int]$rulesLimit = 500) {
+    $items = New-Object System.Collections.Generic.List[object]
+    $cats = New-Object System.Collections.Generic.List[string]
+    $errs = New-Object System.Collections.Generic.List[object]
+    $run = {
+        param([string]$cat, [string]$cmd, [scriptblock]$body)
+        if (-not (Has-Cmd $cmd)) { $errs.Add([pscustomobject]@{ Категория = $cat; Ошибка = "нет командлета $cmd (нужна роль, см. docs/rbac.md)" }); return }
+        Set-Status "Конфигурация: $cat ..."
+        try { & $body; $cats.Add($cat) } catch { $errs.Add([pscustomobject]@{ Категория = $cat; Ошибка = $_.Exception.Message }); Write-AppLog "Конфигурация [$cat]: $($_.Exception.Message)" }
+    }
+    & $run 'Правило транспорта' 'Get-TransportRule' {
+        foreach ($r in @(Get-TransportRule -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Правило транспорта' ([string]$r.Name) @{
+                        State = [string]$r.State; Mode = [string]$r.Mode; Priority = [string]$r.Priority
+                        BlindCopyTo = @(Get-AddrList $r.BlindCopyTo); RedirectMessageTo = @(Get-AddrList $r.RedirectMessageTo)
+                        CopyTo = @(Get-AddrList $r.CopyTo); AddToRecipients = @(Get-AddrList $r.AddToRecipients)
+                        DeleteMessage = [string]$r.DeleteMessage; SetSCL = [string]$r.SetSCL; RouteMessageOutboundConnector = [string]$r.RouteMessageOutboundConnector
+                        _WhenChanged = $r.WhenChanged; _Description = (([string]$r.Description) -replace '\s+', ' ').Trim()
+                    }))
+        }
+    }
+    & $run 'Правило журналирования' 'Get-JournalRule' {
+        foreach ($r in @(Get-JournalRule -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Правило журналирования' ([string]$r.Name) @{
+                        JournalEmailAddress = (([string]$r.JournalEmailAddress) -replace '(?i)^smtp:', ''); Enabled = [string]$r.Enabled; Scope = [string]$r.Scope; Recipient = [string]$r.Recipient
+                    }))
+        }
+    }
+    & $run 'Коннектор отправки' 'Get-SendConnector' {
+        foreach ($r in @(Get-SendConnector -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Коннектор отправки' ([string]$r.Name) @{
+                        AddressSpaces = @(@($r.AddressSpaces) | ForEach-Object { [string]$_ }); SmartHosts = @(@($r.SmartHosts) | Where-Object { $_ } | ForEach-Object { [string]$_ })
+                        DNSRoutingEnabled = [string]$r.DNSRoutingEnabled; Enabled = [string]$r.Enabled; _WhenChanged = $r.WhenChanged
+                    }))
+        }
+    }
+    & $run 'Удалённый домен' 'Get-RemoteDomain' {
+        foreach ($r in @(Get-RemoteDomain -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Удалённый домен' ([string]$r.Name) @{ DomainName = [string]$r.DomainName; AutoForwardEnabled = [string]$r.AutoForwardEnabled }))
+        }
+    }
+    & $run 'Назначение роли' 'Get-ManagementRoleAssignment' {
+        foreach ($role in 'ApplicationImpersonation', 'Mailbox Import Export', 'Mailbox Search') {
+            foreach ($a in @(Get-ManagementRoleAssignment -Role $role -ErrorAction Stop)) {
+                $items.Add((New-StateItem 'Назначение роли' ([string]$a.Name) @{
+                            Role = $role; Assignee = [string]$a.RoleAssigneeName; AssigneeType = [string]$a.RoleAssigneeType
+                            Delegation = [string]$a.RoleAssignmentDelegationType; Enabled = [string]$a.Enabled; _WhenChanged = $a.WhenChanged
+                        }))
+            }
+        }
+    }
+    & $run 'Пересылка ящика' 'Get-Mailbox' {
+        foreach ($m in @(Get-Mailbox -ResultSize Unlimited -Filter '(ForwardingSmtpAddress -ne $null) -or (ForwardingAddress -ne $null)' -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Пересылка ящика' ([string]$m.PrimarySmtpAddress) @{
+                        ForwardingSmtpAddress = (([string]$m.ForwardingSmtpAddress) -replace '(?i)^smtp:', ''); ForwardingAddress = [string]$m.ForwardingAddress
+                        DeliverToMailboxAndForward = [string]$m.DeliverToMailboxAndForward
+                    }))
+        }
+    }
+    if ($withRules) {
+        & $run 'Правило входящих' 'Get-InboxRule' {
+            $mbx = @(Get-Mailbox -ResultSize $rulesLimit -RecipientTypeDetails UserMailbox, SharedMailbox -ErrorAction Stop)
+            $n = 0; $bad = 0
+            foreach ($m in $mbx) {
+                $n++
+                if (($n % 10) -eq 0) { Set-Status ("Правила входящих: {0} из {1} ящиков..." -f $n, $mbx.Count) }
+                $addr = [string]$m.PrimarySmtpAddress
+                try {
+                    foreach ($r in @(Get-InboxRule -Mailbox $addr -ErrorAction Stop)) {
+                        $rd = ConvertTo-RuleData $r
+                        if ((Get-InboxRuleRisk $rd).Risk -eq 'OK') { continue }
+                        $rd.Mailbox = $addr
+                        $items.Add((New-StateItem 'Правило входящих' ("$addr | " + [string]$r.Name) $rd))
+                    }
+                } catch { $bad++ }
+            }
+            Write-AppLog ("Правила входящих: проверено ящиков {0}, ошибок {1}" -f $mbx.Count, $bad)
+        }
+    }
+    & $run 'Переопределение настроек' 'Get-SettingOverride' {
+        foreach ($o in @(Get-SettingOverride -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Переопределение настроек' ([string]$o.Name) @{
+                        Component = [string]$o.ComponentName; Section = [string]$o.SectionName; Parameters = (@($o.Parameters) -join ', '); Server = (@($o.Server) -join ', ')
+                    }))
+        }
+    }
+    $exServers = @()
+    & $run 'Сервер' 'Get-ExchangeServer' {
+        foreach ($x in @(Get-ExchangeServer -ErrorAction Stop)) {
+            $items.Add((New-StateItem 'Сервер' ([string]$x.Name) @{ Version = [string]$x.AdminDisplayVersion; Edition = [string]$x.Edition; Roles = [string]$x.ServerRole }))
+        }
+    }
+    $exServers = @($items | Where-Object { $_.Категория -eq 'Сервер' -and $_.Data.Roles -match 'Mailbox|ClientAccess' } | ForEach-Object { $_.Ключ })
+    & $run 'Виртуальный каталог' 'Get-WebServicesVirtualDirectory' {
+        foreach ($cmd in 'Get-WebServicesVirtualDirectory', 'Get-OwaVirtualDirectory', 'Get-EcpVirtualDirectory', 'Get-ActiveSyncVirtualDirectory',
+            'Get-OabVirtualDirectory', 'Get-MapiVirtualDirectory', 'Get-PowerShellVirtualDirectory', 'Get-AutodiscoverVirtualDirectory') {
+            if (-not (Has-Cmd $cmd)) { continue }
+            $vds = @()
+            try { $vds = @(& $cmd -ADPropertiesOnly -ErrorAction Stop) } catch { try { $vds = @(& $cmd -ErrorAction Stop) } catch { Write-AppLog "${cmd}: $($_.Exception.Message)" } }
+            foreach ($v in $vds) {
+                $items.Add((New-StateItem 'Виртуальный каталог' ("{0} {1}" -f $v.Server, $v.Name) @{ ExtendedProtection = [string]$v.ExtendedProtectionTokenChecking }))
+            }
+        }
+    }
+    if ($exServers.Count) {
+        & $run 'Сертификат' 'Get-ExchangeCertificate' {
+            foreach ($sv in $exServers) {
+                foreach ($c in @(Get-ExchangeCertificate -Server $sv -ErrorAction Stop)) {
+                    $svc = [string]$c.Services
+                    if (-not $svc -or $svc -eq 'None') { continue }
+                    $na = [datetime]$c.NotAfter
+                    $items.Add((New-StateItem 'Сертификат' ("$sv " + [string]$c.Thumbprint) @{ Subject = [string]$c.Subject; Services = $svc; NotAfter = $na.ToString('yyyy-MM-dd'); _NotAfter = $na }))
+                }
+            }
+        }
+    }
+    return @{ Items = $items.ToArray(); Categories = $cats.ToArray(); Errors = $errs.ToArray(); Time = (Get-Date); WithRules = $withRules }
+}
+
+# Поддержка версий Exchange (таблица на 12.2026): 2013 — до 11.04.2023, 2016 и 2019 — до 14.10.2025, далее Exchange Server SE (15.2.2562+)
+function Get-ExchangeBuildStatus([string]$v) {
+    if ($v -notmatch '(\d+)\.(\d+)\D+?(\d+)\.(\d+)') { return @{ Risk = 'ВНИМАНИЕ'; Text = "версия не распознана: $v" } }
+    $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $bld = [int]$Matches[3]
+    $b = '{0}.{1}.{2}.{3}' -f $maj, $min, $bld, $Matches[4]
+    if ($maj -lt 15) { return @{ Risk = 'РИСК'; Text = "Exchange 2010 или старше ($b): поддержки нет давно" } }
+    if ($maj -eq 15 -and $min -eq 0) { return @{ Risk = 'РИСК'; Text = "Exchange 2013 ($b): поддержка закончилась 11.04.2023, обновлений безопасности нет" } }
+    if ($maj -eq 15 -and $min -eq 1) { return @{ Risk = 'РИСК'; Text = "Exchange 2016 ($b): поддержка закончилась 14.10.2025, обновлений безопасности нет" } }
+    if ($maj -eq 15 -and $min -eq 2 -and $bld -lt 2562) { return @{ Risk = 'РИСК'; Text = "Exchange 2019 ($b): поддержка закончилась 14.10.2025 — нужен переход на Exchange Server SE" } }
+    if ($maj -eq 15 -and $min -eq 2) { return @{ Risk = 'OK'; Text = "Exchange Server SE ($b): сверьте с последним обновлением безопасности (SU) на сайте Microsoft" } }
+    return @{ Risk = 'ВНИМАНИЕ'; Text = "неизвестная версия ($b)" }
+}
+
+function Get-ConfigFindings($state, $internal, $trusted) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $add = { param($r, $cat, $obj, $det, $rec) $out.Add([pscustomobject]@{ Оценка = $r; Категория = $cat; Объект = [string]$obj; Детали = [string]$det; Рекомендация = [string]$rec }) }
+    $recent = (Get-Date).AddDays(-30)
+    $isExt = { param($a) $a -and -not (Test-Internal (Get-MailDomain $a) $internal) }
+    foreach ($it in @($state.Items)) {
+        $d = $it.Data; $k = $it.Ключ; $cat = $it.Категория
+        $chg = if ($d.Contains('_WhenChanged') -and $null -ne $d._WhenChanged -and ([datetime]$d._WhenChanged) -gt $recent) { ('изменено {0:dd.MM.yyyy}' -f [datetime]$d._WhenChanged) } else { '' }
+        switch ($cat) {
+            'Правило транспорта' {
+                $rc = @(@($d.BlindCopyTo) + @($d.RedirectMessageTo) + @($d.CopyTo) + @($d.AddToRecipients) | Where-Object { $_ })
+                $ext = @($rc | Where-Object { & $isExt $_ })
+                $r = 'OK'; $why = @()
+                if ($ext.Count) { $r = 'РИСК'; $why += 'копирует или перенаправляет письма наружу: ' + ($ext -join ', ') }
+                elseif ($rc.Count) { $r = 'ВНИМАНИЕ'; $why += 'копирует или перенаправляет письма: ' + ($rc -join ', ') }
+                if ($d.DeleteMessage -eq 'True') { $r = Get-MaxRisk $r 'ВНИМАНИЕ'; $why += 'удаляет письма без уведомления' }
+                if ($d.SetSCL -eq '-1') { $r = Get-MaxRisk $r 'ВНИМАНИЕ'; $why += 'отключает антиспам (SCL -1)' }
+                if ($d.RouteMessageOutboundConnector) { $r = Get-MaxRisk $r 'ВНИМАНИЕ'; $why += "отправляет через коннектор $($d.RouteMessageOutboundConnector)" }
+                if ($chg) { $r = Get-MaxRisk $r 'ВНИМАНИЕ'; $why += $chg }
+                if (-not $why.Count) { $why += 'без копирования и перенаправления' }
+                & $add $r $cat $k ("состояние: $($d.State); " + ($why -join '; ')) $(if ($r -ne 'OK') { 'сверить с администраторами Exchange: кто и зачем создал правило' } else { '' })
+            }
+            'Правило журналирования' {
+                $ja = [string]$d.JournalEmailAddress
+                if (& $isExt $ja) { & $add 'РИСК' $cat $k "копии писем ($($d.Scope)) уходят на внешний адрес $ja; включено: $($d.Enabled)" 'если это не согласованный архив — отключить правило и расследовать' }
+                else { & $add 'ВНИМАНИЕ' $cat $k "копии писем ($($d.Scope)) уходят на $ja; включено: $($d.Enabled)" 'убедиться, что это архив организации' }
+            }
+            'Коннектор отправки' {
+                $why = @(); $r = 'OK'
+                $sh = @($d.SmartHosts | Where-Object { $_ })
+                if ($sh.Count -and $d.DNSRoutingEnabled -ne 'True') { $r = 'ВНИМАНИЕ'; $why += 'отправка через smart host: ' + ($sh -join ', ') }
+                $as = @($d.AddressSpaces | Where-Object { $_ -and $_ -notmatch '^(smtp:)?\*(;\d+)?$' })
+                if ($as.Count) { $r = 'ВНИМАНИЕ'; $why += 'отдельный маршрут для: ' + ($as -join ', ') }
+                if ($chg) { $r = Get-MaxRisk $r 'ВНИМАНИЕ'; $why += $chg }
+                if (-not $why.Count) { $why += 'обычная отправка в интернет (DNS)' }
+                & $add $r $cat $k (($why -join '; ') + "; включён: $($d.Enabled)") $(if ($r -ne 'OK') { 'сверить маршрут с администраторами' } else { '' })
+            }
+            'Удалённый домен' {
+                if ($d.AutoForwardEnabled -eq 'True' -and $d.DomainName -eq '*') { & $add 'ВНИМАНИЕ' $cat $k 'автопересылка разрешена для всех внешних доменов' 'запретить автопересылку (AutoForwardEnabled $false) или разрешить только нужным доменам' }
+                elseif ($d.AutoForwardEnabled -eq 'True') { & $add '' $cat $k "автопересылка разрешена для $($d.DomainName)" '' }
+                else { & $add 'OK' $cat $k "автопересылка запрещена ($($d.DomainName))" '' }
+            }
+            'Назначение роли' {
+                if ($d.Delegation -like 'Delegating*') { & $add 'OK' $cat $k "$($d.Role) — $($d.Assignee): делегирующее (право выдавать роль)" '' }
+                elseif ((Test-Trusted $d.Assignee $trusted) -or $script:DefaultRoleAssignees -contains $d.Assignee) { & $add 'OK' $cat $k "$($d.Role) — $($d.Assignee) ($($d.AssigneeType)): штатное или доверенное назначение" '' }
+                elseif ($d.Role -eq 'ApplicationImpersonation') { & $add 'РИСК' $cat $k "ApplicationImpersonation — $($d.Assignee) ($($d.AssigneeType)): доступ ко всем ящикам через EWS от имени пользователей $chg" 'выяснить, какой системе нужна роль; если не нужна — удалить назначение' }
+                else { & $add 'ВНИМАНИЕ' $cat $k "$($d.Role) — $($d.Assignee) ($($d.AssigneeType)): может выгружать или искать в любых ящиках $chg" 'сверить со списком согласованных учёток; добавить в «Доверенные», если согласовано' }
+            }
+            'Пересылка ящика' {
+                $fs = [string]$d.ForwardingSmtpAddress
+                if (& $isExt $fs) { & $add 'РИСК' $cat $k "пересылка на внешний адрес $fs; хранить копию: $($d.DeliverToMailboxAndForward)" 'проверить ящик на компрометацию (вкладка 6)' }
+                else { & $add 'ВНИМАНИЕ' $cat $k ("пересылка на " + (($fs + ' ' + $d.ForwardingAddress).Trim())) 'убедиться, что пересылка согласована' }
+            }
+            'Правило входящих' {
+                $ri = Get-InboxRuleRisk $d
+                & $add $ri.Risk $cat $k (($ri.Why -join '; ') + "; включено: $($d.Enabled)") 'проверить ящик на компрометацию (вкладка 6)'
+            }
+            'Переопределение настроек' {
+                $all = "$($d.Component) $($d.Section) $k $($d.Parameters)"
+                if ($all -match '(?i)amsi|HttpRequestFiltering' -and $d.Parameters -match '(?i)enabled\s*=\s*false') { & $add 'РИСК' $cat $k "AMSI отключён: Exchange не передаёт запросы антивирусу ($($d.Parameters))" 'удалить переопределение, если отключение не согласовано' }
+                else { & $add 'ВНИМАНИЕ' $cat $k "$($d.Component)/$($d.Section): $($d.Parameters)" 'сверить с администраторами' }
+            }
+            'Сервер' {
+                $bs = Get-ExchangeBuildStatus $d.Version
+                & $add $bs.Risk $cat $k ("$($bs.Text); роли: $($d.Roles)") $(if ($bs.Risk -ne 'OK') { 'обновить Exchange до поддерживаемой версии' } else { '' })
+            }
+            'Виртуальный каталог' {
+                if ($d.ExtendedProtection -eq 'None' -or -not $d.ExtendedProtection) { & $add 'ВНИМАНИЕ' $cat $k 'Extended Protection выключена (защита от перехвата NTLM-аутентификации)' 'включить Extended Protection (скрипт Microsoft ExchangeExtendedProtectionManagement)' }
+                else { & $add 'OK' $cat $k "Extended Protection: $($d.ExtendedProtection)" '' }
+            }
+            'Сертификат' {
+                $na = [datetime]$d._NotAfter
+                if ($na -lt (Get-Date)) { & $add 'РИСК' $cat $k "сертификат истёк $($na.ToString('dd.MM.yyyy')): $($d.Subject) ($($d.Services))" 'заменить сертификат' }
+                elseif ($na -lt (Get-Date).AddDays(30)) { & $add 'ВНИМАНИЕ' $cat $k "сертификат истекает $($na.ToString('dd.MM.yyyy')): $($d.Subject) ($($d.Services))" 'запланировать замену' }
+                else { & $add 'OK' $cat $k "действует до $($na.ToString('dd.MM.yyyy')): $($d.Subject)" '' }
+            }
+        }
+    }
+    foreach ($e in @($state.Errors)) { & $add 'нет доступа' $e.Категория '-' $e.Ошибка 'см. docs/rbac.md' }
+    return @($out | Sort-Object @{ Expression = { Get-RiskRank $_.Оценка }; Descending = $true }, Категория, Объект)
+}
+
+function Save-ConfigSnapshot($state, [string]$dir = $script:SnapDir) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $file = Join-Path $dir ('state_{0}.json' -f (Stamp))
+    $obj = [ordered]@{
+        Program = "PostmasterLens $script:Version"; Created = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'); By = $script:St.User; Computer = $env:COMPUTERNAME
+        Server = $script:St.Server; WithRules = [bool]$state.WithRules; Categories = @($state.Categories)
+        Items = @(@($state.Items) | ForEach-Object { [ordered]@{ Категория = $_.Категория; Ключ = $_.Ключ; Значение = $_.Значение } })
+    }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText($file, ($obj | ConvertTo-Json -Depth 5), $utf8)
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    [IO.File]::WriteAllText($file + '.sha256', ('{0}  {1}' -f $hash, (Split-Path $file -Leaf)) + "`r`n", $utf8)
+    Write-AppLog ("Снимок состояния: {0} (SHA256 {1}, объектов: {2})" -f $file, $hash, @($state.Items).Count)
+    return $file
+}
+
+function Read-ConfigSnapshot([string]$file) {
+    $j = [IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    $integrity = 'нет файла .sha256'
+    if (Test-Path -LiteralPath ($file + '.sha256')) {
+        $exp = (([IO.File]::ReadAllText($file + '.sha256')).Trim() -split '\s+')[0]
+        $integrity = if ($exp -eq (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash) { 'OK' } else { 'ИЗМЕНЁН' }
+    }
+    $items = @(@($j.Items) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Категория = [string]$_.Категория; Ключ = [string]$_.Ключ; Значение = [string]$_.Значение } })
+    return @{ File = $file; Created = [string]$j.Created; By = [string]$j.By; Categories = @(@($j.Categories) | ForEach-Object { [string]$_ }); Items = $items; Integrity = $integrity }
+}
+
+function Get-LastSnapshot([string]$dir = $script:SnapDir) {
+    if (-not (Test-Path -LiteralPath $dir)) { return '' }
+    $f = @(Get-ChildItem -LiteralPath $dir -Filter 'state_*.json' -File | Sort-Object Name -Descending | Select-Object -First 1)
+    if ($f.Count) { return $f[0].FullName } else { return '' }
+}
+
+function Compare-ConfigState($old, $new) {
+    $cats = @(@($old.Categories) | Where-Object { @($new.Categories) -contains $_ })
+    $o = @{}; foreach ($i in @($old.Items)) { if ($cats -contains $i.Категория) { $o["$($i.Категория)|$($i.Ключ)"] = $i } }
+    $n = @{}; foreach ($i in @($new.Items)) { if ($cats -contains $i.Категория) { $n["$($i.Категория)|$($i.Ключ)"] = $i } }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $n.Keys) {
+        $i = $n[$k]
+        if (-not $o.ContainsKey($k)) {
+            $r = if ($script:HotCats -contains $i.Категория) { 'РИСК' } else { 'ВНИМАНИЕ' }
+            $out.Add([pscustomobject]@{ Оценка = $r; Изменение = 'добавлено'; Категория = $i.Категория; Объект = $i.Ключ; Было = ''; Стало = $i.Значение })
+        } elseif ($o[$k].Значение -ne $i.Значение) {
+            $out.Add([pscustomobject]@{ Оценка = 'ВНИМАНИЕ'; Изменение = 'изменено'; Категория = $i.Категория; Объект = $i.Ключ; Было = $o[$k].Значение; Стало = $i.Значение })
+        }
+    }
+    foreach ($k in $o.Keys) {
+        if (-not $n.ContainsKey($k)) { $i = $o[$k]; $out.Add([pscustomobject]@{ Оценка = ''; Изменение = 'удалено'; Категория = $i.Категория; Объект = $i.Ключ; Было = $i.Значение; Стало = '' }) }
+    }
+    foreach ($c in @(@($old.Categories) + @($new.Categories) | Sort-Object -Unique)) {
+        if ($cats -notcontains $c) { $out.Add([pscustomobject]@{ Оценка = ''; Изменение = 'не сравнивалось'; Категория = $c; Объект = '-'; Было = ''; Стало = 'категория собрана только в одном из снимков' }) }
+    }
+    return @($out | Sort-Object @{ Expression = { Get-RiskRank $_.Оценка }; Descending = $true }, Категория, Объект)
 }
 
 # ================================================================
@@ -1169,6 +1917,15 @@ function Get-RbacCheck {
         'Get-InboxRule'               = 'Mail Recipients / View-Only Recipients: правила входящих'
         'Get-MailboxPermission'       = 'View-Only Recipients: делегирование ящика'
         'Get-RecipientPermission'     = 'View-Only Recipients: «отправить как»'
+        'Get-TransportRule'           = 'View-Only Configuration / Transport Rules: правила транспорта (закрепление)'
+        'Get-JournalRule'             = 'View-Only Configuration / Journaling: правила журналирования'
+        'Get-SendConnector'           = 'View-Only Configuration: коннекторы отправки'
+        'Get-RemoteDomain'            = 'View-Only Configuration: удалённые домены (автопересылка)'
+        'Get-ManagementRoleAssignment' = 'View-Only Configuration / Role Management: кому выданы опасные роли'
+        'Get-ExchangeServer'          = 'View-Only Configuration: версии серверов'
+        'Get-WebServicesVirtualDirectory' = 'View-Only Configuration: Extended Protection'
+        'Get-SettingOverride'         = 'View-Only Configuration: отключение AMSI и др. переопределения'
+        'Get-ExchangeCertificate'     = 'Exchange Server Certificates / View-Only Configuration: сертификаты'
     }
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($k in $need.Keys) { $rows.Add([pscustomobject]@{ Командлет = $k; Доступ = $(if (Has-Cmd $k) { 'ДА' } else { 'нет' }); Назначение = $need[$k] }) }
@@ -1196,6 +1953,7 @@ function Save-Settings {
         [pscustomobject]@{
             Server = $script:St.Server; Domain = $script:St.Domain; Login = $script:St.Login; Https = [bool]$script:St.Https
             Share = $script:St.Share; Internal = $script:St.Internal; Partners = $script:St.Partners; Evidence = $script:St.Evidence
+            Trusted = $script:St.Trusted; YaraExe = $script:St.YaraExe; YaraRules = $script:St.YaraRules; RulesLimit = [int]$script:St.RulesLimit
         } | ConvertTo-Json | Set-Content -Path $script:SettingsFile -Encoding UTF8
     } catch { }
 }
@@ -1204,9 +1962,224 @@ function Load-Settings {
     if (-not (Test-Path $script:SettingsFile)) { return }
     try {
         $j = Get-Content -Path $script:SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($k in 'Server', 'Domain', 'Login', 'Share', 'Internal', 'Partners', 'Evidence') { if ($j.$k) { $script:St[$k] = [string]$j.$k } }
+        foreach ($k in 'Server', 'Domain', 'Login', 'Share', 'Internal', 'Partners', 'Evidence', 'Trusted') { if ($j.$k) { $script:St[$k] = [string]$j.$k } }
+        foreach ($k in 'YaraExe', 'YaraRules') { if ($j.$k -and -not $script:St[$k]) { $script:St[$k] = [string]$j.$k } }
+        if ($j.RulesLimit) { $script:St.RulesLimit = [int]$j.RulesLimit }
         $script:St.Https = [bool]$j.Https
     } catch { }
+}
+
+# ================================================================
+#  ОТЧЁТ ПО ИНЦИДЕНТУ, ОХОТА ПО РАСПИСАНИЮ (-Hunt), ВЫГРУЗКА ДЛЯ SIEM
+# ================================================================
+function Hide-Pii([string]$s) { [regex]::Replace([string]$s, '([A-Za-z0-9])[A-Za-z0-9._%+\-]*@', '$1***@') }
+
+function ConvertTo-HtmlTable($rows, [bool]$mask = $false, [int]$max = 500) {
+    $rows = @($rows)
+    if (-not $rows.Count) { return '<p class="empty">нет данных</p>' }
+    $enc = { param($s) $t = [string]$s; if ($mask) { $t = Hide-Pii $t }; [System.Net.WebUtility]::HtmlEncode($t) }
+    $props = @($rows[0].PSObject.Properties | Where-Object { $_.Name -ne 'Data' } | ForEach-Object { $_.Name })
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<table><tr>')
+    foreach ($p in $props) { [void]$sb.Append('<th>' + (& $enc $p) + '</th>') }
+    [void]$sb.Append('</tr>')
+    foreach ($r in ($rows | Select-Object -First $max)) {
+        $cls = switch (Get-RiskRank ([string]$r.Оценка)) { 2 { ' class="r"' } 1 { ' class="w"' } default { '' } }
+        [void]$sb.Append("<tr$cls>")
+        foreach ($p in $props) {
+            $v = $r.$p
+            if ($v -is [datetime]) { $v = $v.ToString('dd.MM.yyyy HH:mm:ss') }
+            elseif (($v -is [System.Collections.IEnumerable]) -and -not ($v -is [string])) { $v = (@($v) | ForEach-Object { [string]$_ }) -join '; ' }
+            [void]$sb.Append('<td>' + (& $enc $v) + '</td>')
+        }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</table>')
+    if ($rows.Count -gt $max) { [void]$sb.Append("<p class=""empty"">показаны первые $max из $($rows.Count) строк; полностью — в CSV</p>") }
+    return $sb.ToString()
+}
+
+# $d: Case, Author, Computer, Program, ScriptHash, Server, Mask, Sections (@{Title; Text; Rows}), Iocs, Evidence, LogCheck
+function New-IncidentReport([hashtable]$d) {
+    $mask = [bool]$d.Mask
+    $enc = { param($s) $t = [string]$s; if ($mask) { $t = Hide-Pii $t }; [System.Net.WebUtility]::HtmlEncode($t) }
+    $css = 'body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;margin:24px;color:#222}h1{font-size:22px}h2{font-size:17px;margin-top:28px;border-bottom:1px solid #ccc}' +
+    'table{border-collapse:collapse;margin:8px 0;width:100%}td,th{border:1px solid #ccc;padding:3px 6px;vertical-align:top;text-align:left}th{background:#eef2f7}' +
+    'tr.r td{background:#ffe4e1}tr.w td{background:#fffacd}pre{background:#f6f8fa;padding:8px;white-space:pre-wrap}.empty{color:#888}.meta td:first-child{width:220px;font-weight:bold}'
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>' + (& $enc $d.Case) + '</title><style>' + $css + '</style></head><body>')
+    [void]$sb.Append('<h1>Отчёт по инциденту: ' + (& $enc $d.Case) + '</h1><table class="meta">')
+    foreach ($m in @(@('Составлен', (Get-Date).ToString('dd.MM.yyyy HH:mm:ss')), @('Кто составил', $d.Author), @('Компьютер', $d.Computer), @('Программа', $d.Program),
+            @('SHA256 программы', $d.ScriptHash), @('Сервер Exchange', $d.Server), @('Адреса', $(if ($mask) { 'скрыты (u***@домен)' } else { 'показаны полностью' })))) {
+        [void]$sb.Append('<tr><td>' + [System.Net.WebUtility]::HtmlEncode([string]$m[0]) + '</td><td>' + [System.Net.WebUtility]::HtmlEncode([string]$m[1]) + '</td></tr>')
+    }
+    [void]$sb.Append('</table>')
+    $secs = @($d.Sections | Where-Object { $_ })
+    [void]$sb.Append('<h2>Сводка</h2><table><tr><th>Раздел</th><th>Строк</th><th>РИСК</th><th>ВНИМАНИЕ</th></tr>')
+    foreach ($s in $secs) {
+        $rr = @($s.Rows)
+        $nr = @($rr | Where-Object { (Get-RiskRank ([string]$_.Оценка)) -eq 2 }).Count
+        $nw = @($rr | Where-Object { (Get-RiskRank ([string]$_.Оценка)) -eq 1 }).Count
+        $cls = if ($nr) { ' class="r"' } elseif ($nw) { ' class="w"' } else { '' }
+        [void]$sb.Append("<tr$cls><td>" + (& $enc $s.Title) + "</td><td>$($rr.Count)</td><td>$nr</td><td>$nw</td></tr>")
+    }
+    [void]$sb.Append('</table>')
+    $iocs = @($d.Iocs | Where-Object { $_ })
+    if ($iocs.Count) { [void]$sb.Append('<h2>IOC</h2><pre>' + (& $enc ($iocs -join "`n")) + '</pre>') }
+    foreach ($s in $secs) {
+        [void]$sb.Append('<h2>' + (& $enc $s.Title) + '</h2>')
+        if ($s.Text) { [void]$sb.Append('<pre>' + (& $enc $s.Text) + '</pre>') }
+        [void]$sb.Append((ConvertTo-HtmlTable $s.Rows $mask))
+    }
+    [void]$sb.Append('<h2>Доказательства и контрольные суммы</h2><p>SHA256 файлов на момент составления отчёта. Совпадение хэша подтверждает, что файл не изменялся после этого момента.</p>')
+    [void]$sb.Append((ConvertTo-HtmlTable $d.Evidence $false 2000))
+    [void]$sb.Append('<h2>Целостность протокола</h2><p>Каждая строка протокола содержит метку, зависящую от предыдущей строки: изменение, удаление или вставка записи в середине протокола обнаруживается.</p>')
+    [void]$sb.Append((ConvertTo-HtmlTable @($d.LogCheck) $false))
+    [void]$sb.Append('<p class="empty">Сформировано PostmasterLens. Отчёт не содержит паролей; содержимое писем — только в объёме таблиц выше.</p></body></html>')
+    return $sb.ToString()
+}
+
+function Get-EvidenceRows([string]$dir, [datetime]$since) {
+    $rows = New-Object System.Collections.Generic.List[object]
+    $sums = Join-Path $dir 'SHA256SUMS.txt'
+    if (Test-Path -LiteralPath $sums) {
+        foreach ($l in [IO.File]::ReadAllLines($sums, [System.Text.Encoding]::UTF8)) {
+            if ($l -match '^([0-9A-Fa-f]{64})\s+(.+?)\s{2}(.*)$') { $rows.Add([pscustomobject]@{ Файл = $Matches[2]; SHA256 = $Matches[1].ToUpperInvariant(); Сведения = 'из SHA256SUMS.txt: ' + $Matches[3] }) }
+        }
+    }
+    $dirs = @($dir, (Join-Path $dir 'snapshots')) | Where-Object { Test-Path -LiteralPath $_ }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dirs -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $since -and $_.Extension -in '.csv', '.json', '.jsonl', '.cef', '.txt', '.html' -and $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object FullName)) {
+        $rows.Add([pscustomobject]@{ Файл = $f.FullName; SHA256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash; Сведения = ('{0:N0} байт, изменён {1:dd.MM.yyyy HH:mm:ss}' -f $f.Length, $f.LastWriteTime) })
+    }
+    return $rows.ToArray()
+}
+
+function Get-ProgramHash {
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { return (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
+    return 'запуск из exe: см. build_info.txt'
+}
+
+# находка для SIEM и сводки: строка любой проверки с оценкой РИСК/ВНИМАНИЕ
+function ConvertTo-Finding([string]$id, [string]$title, $r) {
+    $sev = if (([string]$r.Оценка) -like 'РИСК*') { 'high' } else { 'medium' }
+    $det = (@($r.PSObject.Properties | Where-Object { $_.Name -ne 'Оценка' -and $_.Name -ne 'Data' } | ForEach-Object {
+                $v = $_.Value; if ($v -is [datetime]) { $v = $v.ToString('yyyy-MM-dd HH:mm:ss') }
+                if ([string]$v) { '{0}={1}' -f $_.Name, $v } }) -join '; ')
+    [pscustomobject]@{ Время = (Get-Date); Id = $id; Проверка = $title; Оценка = [string]$r.Оценка; Важность = $sev; Детали = $det }
+}
+
+function Get-Findings([string]$id, [string]$title, $rows) {
+    @(@($rows) | Where-Object { (Get-RiskRank ([string]$_.Оценка)) -gt 0 } | ForEach-Object { ConvertTo-Finding $id $title $_ })
+}
+
+function ConvertTo-CefValue([string]$s, [switch]$Header) {
+    $s = $s.Replace('\', '\\') -replace "[\r\n]+", ' '
+    if ($Header) { return $s.Replace('|', '\|') }
+    return $s.Replace('=', '\=')
+}
+
+function Write-HuntOutputs([string]$dir, $findings) {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $json = New-Object System.Collections.Generic.List[string]
+    $cef = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @($findings)) {
+        $o = [ordered]@{
+            time = $f.Время.ToString("yyyy-MM-dd'T'HH:mm:ssK"); product = 'PostmasterLens'; version = $script:Version; host = $env:COMPUTERNAME
+            check = $f.Id; title = $f.Проверка; severity = $f.Важность; verdict = $f.Оценка; details = $f.Детали
+        }
+        $json.Add(($o | ConvertTo-Json -Compress))
+        $sev = if ($f.Важность -eq 'high') { 8 } else { 5 }
+        $hdr = (@('CEF:0', 'PostmasterLens', 'PostmasterLens', $script:Version, $f.Id, $f.Проверка, $sev) | ForEach-Object { ConvertTo-CefValue ([string]$_) -Header }) -join '|'
+        $ms = ([DateTimeOffset]$f.Время).ToUnixTimeMilliseconds()
+        $cef.Add(('{0}|rt={1} dvchost={2} msg={3}' -f $hdr, $ms, (ConvertTo-CefValue $env:COMPUTERNAME), (ConvertTo-CefValue ($f.Оценка + ': ' + $f.Детали))))
+    }
+    [IO.File]::WriteAllLines((Join-Path $dir 'findings.jsonl'), [string[]]$json.ToArray(), $utf8)
+    [IO.File]::WriteAllLines((Join-Path $dir 'findings.cef'), [string[]]$cef.ToArray(), $utf8)
+    @($findings) | Select-Object Время, Id, Проверка, Оценка, Важность, Детали | Export-Csv -Path (Join-Path $dir 'findings.csv') -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+}
+
+function Get-HuntExitCode($findings) {
+    $f = @($findings)
+    if (@($f | Where-Object { $_.Оценка -like 'РИСК*' }).Count) { return 3 }
+    if ($f.Count) { return 2 }
+    return 0
+}
+
+# Охота по расписанию: без окна, вход под текущей учёткой Windows (Kerberos, в т.ч. gMSA) — пароли не хранятся.
+function Invoke-HeadlessHunt([string]$srv, [int]$days, [bool]$https, $internal, $partners, $trusted, [bool]$withRules, [int]$rulesLimit) {
+    $start = (Get-Date).AddDays(-$days); $end = Get-Date
+    $dir = Join-Path $script:OutDir ('hunt_' + (Stamp))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $findings = New-Object System.Collections.Generic.List[object]
+    $sections = New-Object System.Collections.Generic.List[object]
+    $errors = New-Object System.Collections.Generic.List[string]
+    $step = {
+        param([string]$id, [string]$title, [scriptblock]$sb)
+        Write-Host "  $title ..."
+        try {
+            $rows = @(& $sb)
+            if ($rows.Count) { $rows | Select-Object * -ExcludeProperty Data | Export-Csv -Path (Join-Path $dir ($id + '.csv')) -NoTypeInformation -Encoding UTF8 -Delimiter ';' }
+            $ff = @(Get-Findings $id $title $rows)
+            foreach ($x in $ff) { $findings.Add($x) }
+            $sections.Add(@{ Title = $title; Text = ''; Rows = @($rows | Where-Object { (Get-RiskRank ([string]$_.Оценка)) -gt 0 }) })
+            Write-Host ("    строк: {0}, находок: {1}" -f $rows.Count, $ff.Count)
+            Write-AppLog ("Охота по расписанию [{0}]: строк {1}, находок {2}" -f $id, $rows.Count, $ff.Count)
+        } catch {
+            $errors.Add("${title}: $($_.Exception.Message)")
+            Write-Host "    ОШИБКА: $($_.Exception.Message)" -ForegroundColor Red
+            Write-AppLog "Охота по расписанию [$id]: ОШИБКА $($_.Exception.Message)"
+        }
+    }
+    Write-Host "PostmasterLens $script:Version — охота по расписанию: $srv, период $($start.ToString('dd.MM.yyyy HH:mm')) – $($end.ToString('dd.MM.yyyy HH:mm'))"
+    Write-AppLog "=== Охота по расписанию: сервер $srv, дней $days, папка $dir ==="
+    Connect-Exchange $srv '' '' $null $https
+    if (-not @($internal).Count) { $internal = @($script:St.Accepted) }
+    $prot = @(@($internal) + @($partners) | Where-Object { $_ } | Sort-Object -Unique)
+    $cache = @()
+    & $step 'track' 'Журнал доставки' { $script:hc = @(Get-Track @{ Start = $start; End = $end } @('RECEIVE', 'DELIVER', 'SEND', 'FAIL')); @() }
+    $cache = @($script:hc)
+    if ($cache.Count -and @($internal).Count) {
+        $hours = [Math]::Max(1, [Math]::Min(24, [int]($days * 12)))
+        & $step 'hunt_campaigns' 'Кампании' { Find-Campaigns $cache $internal 10 | ForEach-Object { $_ | Add-Member -NotePropertyName Оценка -NotePropertyValue $(if ($_.Доменов -le 2 -and $_.Получателей -ge 20) { 'ВНИМАНИЕ' } else { '' }) -PassThru } }
+        & $step 'hunt_lookalikes' 'Похожие домены' { Find-Lookalikes $cache $internal $prot }
+        & $step 'hunt_newdomains' "Новые домены за $hours ч" { Find-NewDomains $cache $internal $prot $hours $start $end }
+        & $step 'hunt_outbound' 'Всплески исходящих' { Find-Outbound $cache $internal 100 }
+        & $step 'hunt_external_ip' 'Свои домены с внешних IP' { Find-ExternalIp $cache $internal }
+        & $step 'hunt_watchlist' 'Совпадения со списком IOC' {
+            $w = @(Get-WatchIocs -NoHash)
+            if ($w.Count) { Find-Ioc $cache $w | ForEach-Object { $_ | Add-Member -NotePropertyName Оценка -NotePropertyValue 'РИСК' -PassThru } }
+        }
+    } elseif (-not @($internal).Count) { $errors.Add('свои домены неизвестны: укажите -Internal') }
+    $state = $null
+    & $step 'config' 'Закрепление и конфигурация' { $script:hs = Get-ConfigState $withRules $rulesLimit; Get-ConfigFindings $script:hs $internal $trusted }
+    $state = $script:hs
+    if ($state) {
+        & $step 'config_diff' 'Изменения с прошлого снимка' {
+            $last = Get-LastSnapshot
+            if ($last) {
+                $old = Read-ConfigSnapshot $last
+                if ($old.Integrity -eq 'ИЗМЕНЁН') { [pscustomobject]@{ Оценка = 'РИСК'; Изменение = 'снимок изменён'; Категория = '-'; Объект = $last; Было = ''; Стало = 'хэш снимка не совпадает с .sha256' } }
+                Compare-ConfigState $old $state
+            }
+        }
+        [void](Save-ConfigSnapshot $state)
+    }
+    & $step 'admin_audit' 'Подозрительные действия администраторов' { Find-SuspiciousAdmin (Get-AdminAuditEntries $start $end '' '') $internal $trusted }
+    Disconnect-Exchange
+
+    Write-HuntOutputs $dir $findings.ToArray()
+    $html = New-IncidentReport @{
+        Case = "Охота по расписанию $($end.ToString('dd.MM.yyyy HH:mm'))"; Author = $script:St.User; Computer = $env:COMPUTERNAME; Program = "PostmasterLens $script:Version"
+        ScriptHash = (Get-ProgramHash); Server = $srv; Mask = $false; Sections = $sections.ToArray(); Iocs = @($errors | ForEach-Object { "ошибка: $_" })
+        Evidence = @(Get-EvidenceRows $dir $start); LogCheck = (Test-LogChain $script:LogFile)
+    }
+    [IO.File]::WriteAllText((Join-Path $dir 'summary.html'), $html, (New-Object System.Text.UTF8Encoding($true)))
+    $code = Get-HuntExitCode $findings.ToArray()
+    if ($errors.Count -and -not $findings.Count -and -not $cache.Count -and -not $state) { $code = 1 }
+    $nr = @($findings | Where-Object { $_.Важность -eq 'high' }).Count
+    Write-Host ("Итого: находок {0} (РИСК: {1}), ошибок шагов: {2}. Результаты: {3}" -f $findings.Count, $nr, $errors.Count, $dir)
+    Write-AppLog ("=== Охота по расписанию завершена: находок {0} (РИСК {1}), ошибок {2}, код {3}, папка {4} ===" -f $findings.Count, $nr, $errors.Count, $code, $dir)
+    return $code
 }
 
 # ================================================================
@@ -1291,6 +2264,168 @@ $(& $b64 $zip)
     return @{ Raw = $eml; Mz = $mz }
 }
 
+# ---------- демо-данные v2: конфигурация, аудит, вложения ----------
+function New-DemoConfigState {
+    $now = Get-Date
+    $it = New-Object System.Collections.Generic.List[object]
+    $tr = { param($name, $bcc, $changed) @{ State = 'Enabled'; Mode = 'Enforce'; Priority = '0'; BlindCopyTo = @($bcc | Where-Object { $_ }); RedirectMessageTo = @(); CopyTo = @(); AddToRecipients = @()
+            DeleteMessage = 'False'; SetSCL = ''; RouteMessageOutboundConnector = ''; _WhenChanged = $changed; _Description = '' } }
+    $it.Add((New-StateItem 'Правило транспорта' 'Копия для аудита' (& $tr 'Копия для аудита' @('audit-copy@contoso.kz') $now.AddDays(-200))))
+    $it.Add((New-StateItem 'Правило транспорта' 'Sync' (& $tr 'Sync' @('collector@protonmail.com') $now.AddDays(-2))))
+    $it.Add((New-StateItem 'Правило транспорта' 'Блок .iso' (& $tr 'Блок .iso' @() $now.AddDays(-300))))
+    $it.Add((New-StateItem 'Правило журналирования' 'Backup journal' @{ JournalEmailAddress = 'journal@mail-backup.example'; Enabled = 'True'; Scope = 'Global'; Recipient = '' }))
+    $it.Add((New-StateItem 'Коннектор отправки' 'Internet' @{ AddressSpaces = @('SMTP:*;1'); SmartHosts = @(); DNSRoutingEnabled = 'True'; Enabled = 'True'; _WhenChanged = $now.AddDays(-400) }))
+    $it.Add((New-StateItem 'Удалённый домен' 'Default' @{ DomainName = '*'; AutoForwardEnabled = 'True' }))
+    $ra = { param($role, $who, $type, $deleg) @{ Role = $role; Assignee = $who; AssigneeType = $type; Delegation = $deleg; Enabled = 'True'; _WhenChanged = $now.AddDays(-1) } }
+    $it.Add((New-StateItem 'Назначение роли' 'ApplicationImpersonation-svc_sync' (& $ra 'ApplicationImpersonation' 'svc_sync' 'User' 'Regular')))
+    $it.Add((New-StateItem 'Назначение роли' 'ApplicationImpersonation-Hygiene Management' (& $ra 'ApplicationImpersonation' 'Hygiene Management' 'RoleGroup' 'Regular')))
+    $it.Add((New-StateItem 'Назначение роли' 'Mailbox Import Export-OIB-Audit' (& $ra 'Mailbox Import Export' 'OIB-Audit' 'RoleGroup' 'Regular')))
+    $it.Add((New-StateItem 'Пересылка ящика' 'user1@contoso.kz' @{ ForwardingSmtpAddress = 'drop.box@gmail.com'; ForwardingAddress = ''; DeliverToMailboxAndForward = 'True' }))
+    $rd = @{ Name = '.'; Enabled = 'True'; Forward = @('drop.box@gmail.com'); DeleteMessage = 'False'; MoveToFolder = 'RSS Feeds'; MarkAsRead = 'True'; _Description = ''; Mailbox = 'user1@contoso.kz' }
+    $it.Add((New-StateItem 'Правило входящих' 'user1@contoso.kz | .' $rd))
+    $it.Add((New-StateItem 'Переопределение настроек' 'DisablingAMSIScan' @{ Component = 'Cafe'; Section = 'HttpRequestFiltering'; Parameters = 'Enabled=False'; Server = '' }))
+    $it.Add((New-StateItem 'Сервер' 'MBX01' @{ Version = 'Version 15.2 (Build 1748.10)'; Edition = 'Standard'; Roles = 'Mailbox' }))
+    $it.Add((New-StateItem 'Сервер' 'MBX02' @{ Version = 'Version 15.2 (Build 2562.17)'; Edition = 'Standard'; Roles = 'Mailbox' }))
+    $it.Add((New-StateItem 'Виртуальный каталог' 'MBX01 EWS (Default Web Site)' @{ ExtendedProtection = 'None' }))
+    $it.Add((New-StateItem 'Виртуальный каталог' 'MBX01 owa (Default Web Site)' @{ ExtendedProtection = 'Allow' }))
+    $na = $now.Date.AddDays(12)
+    $it.Add((New-StateItem 'Сертификат' 'MBX01 4F2A9C' @{ Subject = 'CN=mail.contoso.kz'; Services = 'IIS, SMTP'; NotAfter = $na.ToString('yyyy-MM-dd'); _NotAfter = $na }))
+    $cats = @('Правило транспорта', 'Правило журналирования', 'Коннектор отправки', 'Удалённый домен', 'Назначение роли', 'Пересылка ящика', 'Правило входящих', 'Переопределение настроек', 'Сервер', 'Виртуальный каталог', 'Сертификат')
+    return @{ Items = $it.ToArray(); Categories = $cats; Errors = @(); Time = $now; WithRules = $true }
+}
+
+# прошлый снимок: без правила Sync, AMSI, svc_sync и пересылки; MBX01 на старой сборке
+function New-DemoOldState {
+    $s = New-DemoConfigState
+    $items = @($s.Items | Where-Object { $_.Ключ -notin 'Sync', 'DisablingAMSIScan', 'ApplicationImpersonation-svc_sync', 'user1@contoso.kz', 'user1@contoso.kz | .' } | ForEach-Object {
+            if ($_.Ключ -eq 'MBX01' -and $_.Категория -eq 'Сервер') { New-StateItem 'Сервер' 'MBX01' @{ Version = 'Version 15.2 (Build 1544.4)'; Edition = 'Standard'; Roles = 'Mailbox' } } else { $_ } })
+    return @{ Items = $items; Categories = $s.Categories; Errors = @(); Time = (Get-Date).AddDays(-7); WithRules = $true }
+}
+
+# журнал аудита администраторов: 02.12.2026 — среда, 05.12.2026 — суббота
+function New-DemoAuditEntries {
+    $mk = { param($t, $who, $cmd, $obj, $prm) [pscustomobject]@{ Time = [datetime]::ParseExact($t, 'dd.MM.yyyy HH:mm', $script:Inv); Caller = $who; Cmdlet = $cmd; Object = $obj; Params = $prm; Succeeded = 'True'; Error = '' } }
+    @(
+        (& $mk '02.12.2026 02:14' 'CONTOSO\adm_exch2' 'New-MailboxExportRequest' 'ceo' ([ordered]@{ Mailbox = 'ceo'; FilePath = '\\10.9.9.9\c$\temp\ceo.pst' })),
+        (& $mk '02.12.2026 11:00' 'CONTOSO\adm_oib' 'New-MailboxExportRequest' 'user1' ([ordered]@{ Mailbox = 'user1'; FilePath = '\\fs01\oib-pst$\user1.pst' })),
+        (& $mk '02.12.2026 14:20' 'CONTOSO\adm_exch2' 'Set-Mailbox' 'contoso.kz/Users/user1' ([ordered]@{ Identity = 'user1'; ForwardingSmtpAddress = 'smtp:drop.box@gmail.com'; DeliverToMailboxAndForward = 'True' })),
+        (& $mk '03.12.2026 23:40' 'CONTOSO\adm_exch2' 'New-TransportRule' 'Sync' ([ordered]@{ Name = 'Sync'; BlindCopyTo = 'collector@protonmail.com'; SentToScope = 'NotInOrganization' })),
+        (& $mk '03.12.2026 23:45' 'CONTOSO\adm_exch2' 'New-ManagementRoleAssignment' 'ApplicationImpersonation-svc_sync' ([ordered]@{ Role = 'ApplicationImpersonation'; User = 'svc_sync' })),
+        (& $mk '04.12.2026 10:00' 'CONTOSO\adm_exch1' 'Add-MailboxPermission' 'ceo' ([ordered]@{ Identity = 'ceo'; User = 'CONTOSO\adm_exch2'; AccessRights = 'FullAccess' })),
+        (& $mk '04.12.2026 10:30' 'CONTOSO\adm_exch1' 'Set-Mailbox' 'user7' ([ordered]@{ Identity = 'user7'; Office = 'Каб. 5' })),
+        (& $mk '05.12.2026 12:00' 'CONTOSO\adm_exch2' 'New-SettingOverride' 'DisablingAMSIScan' ([ordered]@{ Name = 'DisablingAMSIScan'; Component = 'Cafe'; Section = 'HttpRequestFiltering'; Parameters = 'Enabled=False' }))
+    )
+}
+
+# zip из записей @{ Name; Data; Deflate; Encrypted } (только локальные заголовки — этого достаточно для разбора)
+function New-DemoZip($entries) {
+    $ms = New-Object System.IO.MemoryStream
+    foreach ($e in @($entries)) {
+        $nm = [System.Text.Encoding]::UTF8.GetBytes([string]$e.Name)
+        $data = [byte[]]$e.Data; $comp = $data; $method = 0
+        if ($e.Deflate) {
+            $cs = New-Object System.IO.MemoryStream
+            $ds = New-Object System.IO.Compression.DeflateStream($cs, [System.IO.Compression.CompressionMode]::Compress, $true)
+            $ds.Write($data, 0, $data.Length); $ds.Dispose()
+            $comp = $cs.ToArray(); $cs.Dispose(); $method = 8
+        }
+        $h = New-Object byte[] 30
+        $h[0] = 0x50; $h[1] = 0x4B; $h[2] = 3; $h[3] = 4; $h[4] = 20
+        $h[6] = $(if ($e.Encrypted) { 1 } else { 0 }); $h[8] = $method
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$comp.Length), 0, $h, 18, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$data.Length), 0, $h, 22, 4)
+        $h[26] = $nm.Length
+        $ms.Write($h, 0, 30); $ms.Write($nm, 0, $nm.Length); $ms.Write($comp, 0, $comp.Length)
+    }
+    $r = $ms.ToArray(); $ms.Dispose()
+    return , $r
+}
+
+# минимальный ISO9660 с одним файлом в корне
+function New-DemoIso([string]$name, [byte[]]$data) {
+    $ss = 2048
+    $b = New-Object byte[] ([int]((19 + [Math]::Ceiling($data.Length / $ss)) * $ss))
+    $cd = [System.Text.Encoding]::ASCII.GetBytes('CD001')
+    $rec = {
+        param([int]$at, [int]$lba, [int]$size, [int]$flags, [byte[]]$nm)
+        $len = 33 + $nm.Length; if ($len % 2) { $len++ }
+        $b[$at] = $len
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$lba), 0, $b, $at + 2, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$size), 0, $b, $at + 10, 4)
+        $b[$at + 25] = $flags; $b[$at + 32] = $nm.Length
+        [Array]::Copy($nm, 0, $b, $at + 33, $nm.Length)
+        return $len
+    }
+    $b[16 * $ss] = 1; [Array]::Copy($cd, 0, $b, 16 * $ss + 1, 5); $b[16 * $ss + 6] = 1
+    [void](& $rec (16 * $ss + 156) 18 $ss 2 ([byte[]]@(0)))
+    $b[17 * $ss] = 255; [Array]::Copy($cd, 0, $b, 17 * $ss + 1, 5); $b[17 * $ss + 6] = 1
+    $p = 18 * $ss
+    $p += (& $rec $p 18 $ss 2 ([byte[]]@(0)))
+    $p += (& $rec $p 18 $ss 2 ([byte[]]@(1)))
+    [void](& $rec $p 19 $data.Length 0 ([System.Text.Encoding]::ASCII.GetBytes($name.ToUpperInvariant() + ';1')))
+    [Array]::Copy($data, 0, $b, 19 * $ss, $data.Length)
+    return , $b
+}
+
+# OneNote: сигнатура файла + встроенный файл (FileDataStoreObject) + упоминание run.hta
+function New-DemoOneNote([byte[]]$payload) {
+    $ms = New-Object System.IO.MemoryStream
+    $w = { param([byte[]]$x) $ms.Write($x, 0, $x.Length) }
+    & $w ([byte[]](0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD8, 0xA7, 0x4D, 0xAE, 0xB1, 0x53, 0x78, 0xD0, 0x29, 0x96, 0xD3))
+    & $w (New-Object byte[] 64)
+    & $w ([System.Text.Encoding]::Unicode.GetBytes('Нажмите дважды, чтобы открыть документ: run.hta'))
+    & $w ([byte[]](0xE7, 0x16, 0xE3, 0xBD, 0x65, 0x26, 0x11, 0x45, 0xA4, 0xC4, 0x8D, 0x4D, 0x0B, 0x7A, 0x9E, 0xAC))
+    & $w ([BitConverter]::GetBytes([uint64]$payload.Length))
+    & $w (New-Object byte[] 12)
+    & $w $payload
+    & $w (New-Object byte[] 16)
+    $r = $ms.ToArray(); $ms.Dispose()
+    return , $r
+}
+
+function New-DemoMime([string]$headers, $parts) {
+    $b64 = { param($b) [Convert]::ToBase64String([byte[]]$b, 'InsertLineBreaks') }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($headers.TrimEnd() + "`r`nMIME-Version: 1.0`r`nContent-Type: multipart/mixed; boundary=""B2""`r`n`r`n")
+    foreach ($p in $parts) {
+        [void]$sb.Append("--B2`r`n" + $p.Head.TrimEnd() + "`r`nContent-Transfer-Encoding: base64`r`n`r`n" + (& $b64 $p.Data) + "`r`n")
+    }
+    [void]$sb.Append("--B2--`r`n")
+    return $sb.ToString()
+}
+
+# письмо с «глубокими» вложениями: архив в архиве с exe, архив с паролем и пароль в тексте, ISO с ярлыком, OneNote с exe.
+# Все «вредоносные» файлы безвредны: заголовок MZ/LNK + нули.
+function New-DemoEml2 {
+    $mz = [byte[]](@(0x4D, 0x5A) + (1..300 | ForEach-Object { 0 }))
+    $lnk = [byte[]](@(0x4C, 0, 0, 0) + (1..120 | ForEach-Object { 0 }))
+    $inner = New-DemoZip @(@{ Name = 'payload.exe'; Data = $mz; Deflate = $true })
+    $docs = New-DemoZip @(@{ Name = 'Счёт.pdf'; Data = [System.Text.Encoding]::ASCII.GetBytes('%PDF-1.4 demo'); Deflate = $false }, @{ Name = 'inner.zip'; Data = $inner; Deflate = $false })
+    $secret = New-DemoZip @(@{ Name = 'scan.js'; Data = [System.Text.Encoding]::ASCII.GetBytes('encrypted'); Encrypted = $true })
+    $iso = New-DemoIso 'INVOICE.LNK' $lnk
+    $one = New-DemoOneNote $mz
+    $body = [System.Text.Encoding]::UTF8.GetBytes("Добрый день! Документы во вложении.`r`nПароль к архиву: 7731`r`nБухгалтерия")
+    $hdr = "From: ""Бухгалтерия"" <docs@partner-docs.example>`r`nTo: user1@contoso.kz`r`nSubject: Documents`r`nDate: Mon, 7 Dec 2026 09:00:00 +0500`r`nMessage-ID: <deep1@partner-docs.example>"
+    $parts = @(
+        @{ Head = 'Content-Type: text/plain; charset=utf-8'; Data = $body },
+        @{ Head = "Content-Type: application/zip; name=""docs.zip""`r`nContent-Disposition: attachment; filename=""docs.zip"""; Data = $docs },
+        @{ Head = "Content-Type: application/zip; name=""secret.zip""`r`nContent-Disposition: attachment; filename=""secret.zip"""; Data = $secret },
+        @{ Head = "Content-Type: application/octet-stream; name=""invoice.iso""`r`nContent-Disposition: attachment; filename=""invoice.iso"""; Data = $iso },
+        @{ Head = "Content-Type: application/octet-stream; name=""notes.one""`r`nContent-Disposition: attachment; filename=""notes.one"""; Data = $one })
+    return @{ Raw = (New-DemoMime $hdr $parts); Docs = $docs; Iso = $iso; One = $one }
+}
+
+# письмо-картинка (QR-фишинг): только изображение, текста нет
+function New-DemoEml3 {
+    $png = [byte[]](@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) + (1..200 | ForEach-Object { 7 }))
+    $html = [System.Text.Encoding]::UTF8.GetBytes('<html><body><img src="cid:qr1"></body></html>')
+    $hdr = "From: it-support@helpdesk-mfa.example`r`nTo: user2@contoso.kz`r`nSubject: MFA`r`nDate: Mon, 7 Dec 2026 09:30:00 +0500`r`nMessage-ID: <qr1@helpdesk-mfa.example>"
+    $parts = @(
+        @{ Head = 'Content-Type: text/html; charset=utf-8'; Data = $html },
+        @{ Head = "Content-Type: image/png; name=""qr.png""`r`nContent-ID: <qr1>`r`nContent-Disposition: inline; filename=""qr.png"""; Data = $png })
+    return (New-DemoMime $hdr $parts)
+}
+
 # ================================================================
 #  САМОПРОВЕРКА (без Exchange и без окна)
 # ================================================================
@@ -1373,6 +2508,122 @@ function Invoke-SelfTest {
     Check (@($an.Attachments | Where-Object { $_.SHA256 -eq (Get-Sha256Bytes $mz) }).Count -eq 1) 'SHA256 вложения совпадает'
     Check ($an.Iocs -contains '198.51.100.7' -and $an.Iocs -contains 'c0ntoso.kz' -and $an.Iocs -contains 'pay@evil.ru') 'IOC из письма'
 
+    Write-Host 'Версия 2.0: протокол с хэш-цепочкой' -ForegroundColor Cyan
+    $tmp = Join-Path $script:OutDir ('selftest_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    $saveLog = $script:LogFile; $savePrev = $script:LogPrev
+    try {
+        $script:LogFile = Join-Path $tmp 'log_test.txt'; $script:LogPrev = $null
+        Write-AppLog 'строка 1'; Write-AppLog "строка 2`r`nс переводом"; Write-AppLog 'строка 3'
+        $lc = Test-LogChain $script:LogFile
+        Check ($lc.Оценка -eq 'OK' -and $lc.'С меткой' -eq 3) 'протокол: 3 записи, цепочка цела'
+        $script:LogPrev = $null; Write-AppLog 'строка 4 (после перезапуска)'
+        Check ((Test-LogChain $script:LogFile).Оценка -eq 'OK') 'протокол: продолжение цепочки после перезапуска'
+        $ll = [IO.File]::ReadAllLines($script:LogFile, [System.Text.Encoding]::UTF8)
+        $t2 = Join-Path $tmp 'log_edit.txt'; $e2 = [string[]]$ll.Clone(); $e2[1] = $e2[1].Replace('строка 2', 'строка X')
+        [IO.File]::WriteAllLines($t2, [string[]]$e2, [System.Text.Encoding]::UTF8)
+        $lc = Test-LogChain $t2
+        Check ($lc.Оценка -eq 'РИСК' -and $lc.Нарушение -like 'строка 2*') 'протокол: изменение записи обнаружено'
+        $t3 = Join-Path $tmp 'log_del.txt'
+        [IO.File]::WriteAllLines($t3, [string[]]@($ll[0], $ll[2], $ll[3]), [System.Text.Encoding]::UTF8)
+        Check ((Test-LogChain $t3).Оценка -eq 'РИСК') 'протокол: удаление записи обнаружено'
+    } finally { $script:LogFile = $saveLog; $script:LogPrev = $savePrev }
+
+    Write-Host 'Версия 2.0: список IOC' -ForegroundColor Cyan
+    Check ((Get-IocType ('ab' * 32)) -eq 'SHA256') 'тип IOC SHA256'
+    $wf = Join-Path $tmp 'watch.csv'
+    $n1 = Add-ToWatchlist (ConvertFrom-IocText "evil[.]ru`nbad@x.kz`n$('cd' * 32)") 'тест' 'INC-1' $wf
+    $n2 = Add-ToWatchlist (ConvertFrom-IocText "EVIL.ru`nnew.example") 'тест' '' $wf
+    Check ($n1 -eq 3 -and $n2 -eq 1 -and @(Get-Watchlist $wf).Count -eq 4) 'список IOC: добавление без повторов'
+    Check (@(Get-WatchIocs -NoHash -file $wf).Count -eq 3) 'список IOC без SHA256 для журнала'
+    $fi = @(ConvertFrom-IocFile "Значение;Тип;Источник`r`n198.51.100.7;IP;CERT`r`nhxxp://phish[.]example/a;URL;CERT")
+    Check ($fi.Count -eq 2 -and $fi[0].Type -eq 'IP' -and $fi[1].Value -eq 'phish.example') 'импорт IOC из CSV (первый столбец)'
+    $wl = @{ 'evil.ru' = 1 }
+    Check ((Find-WatchMatch 'a@mail.evil.ru' $wl) -eq 'evil.ru' -and (Find-WatchMatch 'notevil.ru' $wl) -eq '') 'совпадение по родительскому домену'
+
+    Write-Host 'Версия 2.0: вложения' -ForegroundColor Cyan
+    $d2 = New-DemoEml2
+    $ta = Test-Attachment 'docs.zip' $d2.Docs
+    Check ($ta.Оценка -eq 'РИСК' -and $ta.Примечания -match 'архив в архиве: inner\.zip' -and $ta.Примечания -match 'payload\.exe') 'архив в архиве с exe внутри (deflate)'
+    $ti = Test-Attachment 'invoice.iso' $d2.Iso
+    Check ($ti.Тип -eq 'ISO-образ' -and $ti.Примечания -match 'в образе: INVOICE\.LNK' -and $ti.Примечания -match 'LNK') 'содержимое ISO-образа'
+    $to = Test-Attachment 'notes.one' $d2.One
+    Check ($to.Тип -eq 'OneNote' -and $to.Оценка -eq 'РИСК' -and $to.Примечания -match 'встроенных файлов: 1' -and $to.Примечания -match 'run\.hta') 'OneNote: встроенный exe и run.hta'
+    $sm = [System.Text.Encoding]::ASCII.GetBytes('<html><script>var d=atob("' + ('QUFB' * 1200) + '");var u=URL.createObjectURL(new Blob([d]));</script></html>')
+    Check ((Test-Attachment 'doc.html' $sm).Примечания -match 'собирается в браузере') 'HTML-smuggling: base64 + Blob'
+    $a2 = Get-MailAnalysis $d2.Raw $int @() @([pscustomobject]@{ Value = 'partner-docs.example'; Type = 'Domain' })
+    $r2 = $a2.Rows
+    Check (@($r2 | Where-Object { $_.Параметр -eq 'Пароль в тексте' -and $_.Оценка -eq 'РИСК' }).Count -eq 1) 'пароль к архиву в тексте письма'
+    Check (@($r2 | Where-Object { $_.Раздел -eq 'Список IOC' -and $_.Оценка -eq 'РИСК' }).Count -ge 1) 'письмо от домена из списка IOC'
+    Check (@($a2.Iocs | Where-Object { $_ -match '^[0-9a-f]{64}$' }).Count -eq 4) 'SHA256 вложений в IOC письма'
+    $a3 = Get-MailAnalysis (New-DemoEml3) $int @()
+    Check (@($a3.Rows | Where-Object { $_.Параметр -eq 'Письмо-картинка' }).Count -eq 1) 'письмо-картинка (QR-фишинг)'
+    Check (@($ar | Where-Object { $_.Параметр -eq 'Письмо-картинка' -or $_.Параметр -eq 'Пароль в тексте' }).Count -eq 0) 'обычное письмо без ложных срабатываний QR/пароля'
+    $yd = Join-Path $tmp 'yara'; New-Item -ItemType Directory -Path $yd -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $yd 'yara.cmd'), "@echo Demo_Rule %3`r`n", [System.Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText((Join-Path $yd 'demo.yar'), 'rule Demo_Rule { condition: true }', [System.Text.Encoding]::ASCII)
+    $script:St.YaraExe = Join-Path $yd 'yara.cmd'; $script:St.YaraRules = Join-Path $yd 'demo.yar'
+    try { $ty = Test-Attachment 'a.txt' ([System.Text.Encoding]::ASCII.GetBytes('hello')) } finally { $script:St.YaraExe = ''; $script:St.YaraRules = '' }
+    Check ($ty.Оценка -eq 'РИСК' -and $ty.Примечания -match 'YARA: Demo_Rule') 'YARA: срабатывание правила'
+    Check (@(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'PML_yara_*' -Directory -ErrorAction SilentlyContinue).Count -eq 0) 'YARA: временный файл удалён'
+
+    Write-Host 'Версия 2.0: закрепление и конфигурация' -ForegroundColor Cyan
+    $cs = New-DemoConfigState
+    $cfg = @(Get-ConfigFindings $cs $int @('CONTOSO\OIB-Audit'))
+    $cv = { param($cat, $obj) $x = @($cfg | Where-Object { $_.Категория -eq $cat -and $_.Объект -eq $obj }); if ($x.Count) { $x[0].Оценка } else { '?' } }
+    Check ((& $cv 'Правило транспорта' 'Sync') -eq 'РИСК' -and (& $cv 'Правило транспорта' 'Копия для аудита') -eq 'ВНИМАНИЕ' -and (& $cv 'Правило транспорта' 'Блок .iso') -eq 'OK') 'правила транспорта: BCC наружу РИСК, внутрь ВНИМАНИЕ'
+    Check ((& $cv 'Правило журналирования' 'Backup journal') -eq 'РИСК') 'журналирование на внешний адрес'
+    Check ((& $cv 'Назначение роли' 'ApplicationImpersonation-svc_sync') -eq 'РИСК' -and (& $cv 'Назначение роли' 'ApplicationImpersonation-Hygiene Management') -eq 'OK' -and (& $cv 'Назначение роли' 'Mailbox Import Export-OIB-Audit') -eq 'OK') 'роли: ApplicationImpersonation учётке РИСК, штатные и доверенные OK'
+    Check ((& $cv 'Удалённый домен' 'Default') -eq 'ВНИМАНИЕ' -and (& $cv 'Пересылка ящика' 'user1@contoso.kz') -eq 'РИСК' -and (& $cv 'Правило входящих' 'user1@contoso.kz | .') -eq 'РИСК') 'автопересылка, пересылка ящика, правило входящих'
+    Check ((& $cv 'Переопределение настроек' 'DisablingAMSIScan') -eq 'РИСК') 'отключение AMSI'
+    Check ((& $cv 'Сервер' 'MBX01') -eq 'РИСК' -and (& $cv 'Сервер' 'MBX02') -eq 'OK' -and (& $cv 'Виртуальный каталог' 'MBX01 EWS (Default Web Site)') -eq 'ВНИМАНИЕ' -and (& $cv 'Сертификат' 'MBX01 4F2A9C') -eq 'ВНИМАНИЕ') 'версия, Extended Protection, сертификат'
+    Check ((Get-ExchangeBuildStatus 'Version 15.1 (Build 2507.6)').Risk -eq 'РИСК' -and (Get-ExchangeBuildStatus 'Version 15.0 (Build 1497.2)').Risk -eq 'РИСК' -and (Get-ExchangeBuildStatus 'Version 15.2 (Build 2562.17)').Risk -eq 'OK') 'таблица версий Exchange'
+    Check ($cfg[0].Оценка -eq 'РИСК') 'находки отсортированы: РИСК сверху'
+    $sd = Join-Path $tmp 'snapshots'
+    $sf = Save-ConfigSnapshot (New-DemoOldState) $sd
+    $old = Read-ConfigSnapshot $sf
+    Check ($old.Integrity -eq 'OK' -and @($old.Items).Count -eq @((New-DemoOldState).Items).Count -and (Get-LastSnapshot $sd) -eq $sf) 'снимок: сохранение, чтение, SHA256'
+    $df = @(Compare-ConfigState $old $cs)
+    $dv = { param($ch, $obj) @($df | Where-Object { $_.Изменение -eq $ch -and $_.Объект -eq $obj }) }
+    Check (@(& $dv 'добавлено' 'Sync').Count -eq 1 -and (& $dv 'добавлено' 'Sync')[0].Оценка -eq 'РИСК' -and @(& $dv 'добавлено' 'ApplicationImpersonation-svc_sync').Count -eq 1) 'сравнение: новые правило и роль = РИСК'
+    Check (@(& $dv 'изменено' 'MBX01').Count -eq 1 -and @($df | Where-Object { $_.Изменение -eq 'изменено' }).Count -eq 1) 'сравнение: изменена только версия MBX01'
+    $old2 = @{ Items = $old.Items; Categories = @($old.Categories | Where-Object { $_ -ne 'Правило входящих' }) }
+    Check (@(Compare-ConfigState $old2 $cs | Where-Object { $_.Изменение -eq 'не сравнивалось' -and $_.Категория -eq 'Правило входящих' }).Count -eq 1) 'сравнение: категория без данных не считается добавленной'
+    Add-Content -LiteralPath $sf -Value ' ' -Encoding UTF8
+    Check ((Read-ConfigSnapshot $sf).Integrity -eq 'ИЗМЕНЁН') 'снимок: изменение файла обнаружено'
+    $rd = ConvertTo-RuleData ([pscustomobject]@{ Name = 'x'; Enabled = $true; ForwardTo = @(); ForwardAsAttachmentTo = @(); RedirectTo = @(); DeleteMessage = $true; MoveToFolder = ''; MarkAsRead = $false; Description = '' })
+    Check ((Get-InboxRuleRisk $rd).Risk -eq 'ВНИМАНИЕ') 'правило входящих: удаление писем = ВНИМАНИЕ'
+
+    Write-Host 'Версия 2.0: аудит администраторов' -ForegroundColor Cyan
+    $sa = @(Find-SuspiciousAdmin (New-DemoAuditEntries) $int @('adm_oib'))
+    $sv = { param($cmd, $who) @($sa | Where-Object { $_.Командлет -eq $cmd -and $_.Кто -like "*$who" }) }
+    Check ($sa.Count -eq 7 -and $sa[0].Оценка -eq 'РИСК') 'правила аудита: 7 событий, РИСК сверху'
+    $ex = & $sv 'New-MailboxExportRequest' 'adm_exch2'
+    Check ($ex.Count -eq 1 -and $ex[0].Оценка -eq 'РИСК' -and $ex[0].Причина -match 'нерабочее время') 'ночная выгрузка PST не ОИБ'
+    Check ((& $sv 'New-MailboxExportRequest' 'adm_oib')[0].Оценка -eq 'OK') 'выгрузка доверенной учёткой в рабочее время = OK'
+    Check ((& $sv 'Set-Mailbox' 'adm_exch2')[0].Оценка -eq 'РИСК' -and (& $sv 'New-TransportRule' 'adm_exch2')[0].Оценка -eq 'РИСК') 'пересылка наружу и BCC-правило'
+    Check ((& $sv 'New-ManagementRoleAssignment' 'adm_exch2')[0].Оценка -eq 'РИСК' -and (& $sv 'New-SettingOverride' 'adm_exch2')[0].Причина -match 'нерабочее') 'роль RBAC и AMSI в выходной'
+    Check ((& $sv 'Set-Mailbox' 'adm_exch1').Count -eq 0) 'обычное изменение ящика не попадает в находки'
+
+    Write-Host 'Версия 2.0: отчёт и SIEM' -ForegroundColor Cyan
+    Check ((Hide-Pii 'user1@contoso.kz; a@b.kz') -eq 'u***@contoso.kz; a***@b.kz') 'маскирование адресов'
+    $html = New-IncidentReport @{ Case = '<b>INC-1</b>'; Author = 'CONTOSO\adm_oib'; Computer = 'PC'; Program = 'PostmasterLens'; ScriptHash = 'X'; Server = 'mail01'; Mask = $true
+        Sections = @(@{ Title = 'Ящики'; Text = 'user1@contoso.kz'; Rows = @([pscustomobject]@{ Оценка = 'РИСК'; Ящик = 'user1@contoso.kz'; Детали = '<script>x</script>' }) })
+        Iocs = @('bad@evil.ru'); Evidence = @(); LogCheck = (Test-LogChain $saveLog) }
+    Check ($html.Contains('&lt;b&gt;INC-1') -and $html.Contains('&lt;script&gt;') -and $html.Contains('u***@contoso.kz') -and -not $html.Contains('user1@contoso.kz') -and $html.Contains('<tr class="r">')) 'отчёт: экранирование HTML и маскирование'
+    $fd = @(Get-Findings 'config' 'Закрепление и конфигурация' $cfg)
+    Write-HuntOutputs $tmp $fd
+    $jl = @([IO.File]::ReadAllLines((Join-Path $tmp 'findings.jsonl')))
+    $cf = @([IO.File]::ReadAllLines((Join-Path $tmp 'findings.cef')))
+    $j0 = $jl[0] | ConvertFrom-Json
+    Check ($jl.Count -eq $fd.Count -and $fd.Count -gt 5 -and $j0.severity -eq 'high' -and $j0.check -eq 'config' -and $j0.version -eq $script:Version) 'JSONL для SIEM'
+    Check ($cf.Count -eq $fd.Count -and $cf[0].StartsWith("CEF:0|PostmasterLens|PostmasterLens|$($script:Version)|config|") -and $cf[0] -match '\|8\|rt=\d+ ') 'CEF для SIEM'
+    Check ((Get-HuntExitCode $fd) -eq 3 -and (Get-HuntExitCode @($fd | Where-Object { $_.Важность -eq 'medium' })) -eq 2 -and (Get-HuntExitCode @()) -eq 0) 'коды выхода охоты 3/2/0'
+    Check ((ConvertTo-CefValue 'a=b\c|d') -eq 'a\=b\\c|d' -and (ConvertTo-CefValue 'a|b' -Header) -eq 'a\|b') 'экранирование CEF'
+    $ev = @(Get-EvidenceRows $tmp (Get-Date).Date)
+    Check (@($ev | Where-Object { $_.Файл -like '*findings.jsonl' -and $_.SHA256.Length -eq 64 }).Count -eq 1) 'доказательства: SHA256 файлов результата'
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
     Write-Host 'Таблицы' -ForegroundColor Cyan
     $dt = ConvertTo-DataTable $rows
     Check ($dt.Rows.Count -eq $rows.Count -and $dt.Columns['Timestamp'].DataType -eq [datetime] -and $dt.Columns['RcptCount'].DataType -eq [long]) 'DataTable: строки и типы столбцов'
@@ -1426,7 +2677,7 @@ if ($AnalyzeEml) {
     try {
         $path = (Resolve-Path -LiteralPath $AnalyzeEml).Path
         $raw = [IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
-        $res = Get-MailAnalysis $raw (Split-List $Internal) (Split-List $Partners)
+        $res = Get-MailAnalysis $raw (Split-List $Internal) (Split-List $Partners) (Get-WatchIocs)
         Write-AppLog ("Анализ письма (командная строка): {0} (SHA256 {1}): {2}" -f $path, (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash, $res.Rows[0].Значение)
         $res.Rows | Format-Table -AutoSize -Wrap | Out-String -Width 220 | Write-Host
         $csv = Join-Path $script:OutDir ('mail_analysis_{0}.csv' -f (Stamp))
@@ -1435,6 +2686,25 @@ if ($AnalyzeEml) {
         $v = $res.Rows[0].Оценка
         if ($v -eq 'РИСК') { exit 3 } elseif ($v -eq 'ВНИМАНИЕ') { exit 2 } else { exit 0 }
     } catch { Write-Host "ОШИБКА: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+}
+
+# Охота по расписанию (Планировщик заданий), без окна. Пароль не нужен и не хранится: вход под учёткой задания (Kerberos / gMSA).
+if ($Hunt) {
+    try {
+        Load-Settings
+        $srv = if ($Server) { $Server } else { $script:St.Server }
+        if (-not $srv) { throw 'Укажите -Server <FQDN сервера Exchange>.' }
+        $int = @(Split-List $(if ($Internal) { $Internal } else { $script:St.Internal }))
+        $prt = @(Split-List $(if ($Partners) { $Partners } else { $script:St.Partners }))
+        $tr = @(Split-Items $(if ($Trusted) { $Trusted } else { $script:St.Trusted }))
+        $code = Invoke-HeadlessHunt $srv ([Math]::Max(1, $Days)) ([bool]$Https -or [bool]$script:St.Https) $int $prt $tr ([bool]$InboxRules) ([Math]::Max(1, $RulesLimit))
+        exit $code
+    } catch {
+        Write-Host "ОШИБКА: $($_.Exception.Message)" -ForegroundColor Red
+        Write-AppLog "Охота по расписанию: ОШИБКА $($_.Exception.Message)"
+        try { Disconnect-Exchange } catch { }
+        exit 1
+    }
 }
 
 # ================================================================
@@ -1677,6 +2947,14 @@ Add-MenuItem 'Добавить значение ячейки в IOC' {
     $g = Get-MenuGrid
     if ($g -and $g.CurrentCell -and $null -ne $g.CurrentCell.Value) { Add-ToBox $script:UI.Ioc @(([string]$g.CurrentCell.Value) -split '; ') ; Set-Status 'Добавлено в IOC (вкладка «Охота»).' }
 }
+Add-MenuItem 'Добавить значение ячейки в постоянный список IOC' {
+    $g = Get-MenuGrid
+    if (-not ($g -and $g.CurrentCell -and $null -ne $g.CurrentCell.Value)) { return }
+    Invoke-Ui 'Список IOC' {
+        $n = Add-ToWatchlist (ConvertFrom-IocText ((([string]$g.CurrentCell.Value) -split '; ') -join "`n")) 'из таблицы' ''
+        Update-WatchInfo; Set-Status "В постоянный список IOC добавлено: $n"
+    }
+}
 [void]$script:GridMenu.Items.Add('-')
 Add-MenuItem 'Получатели / ящики строк -> список ящиков для поиска' {
     $g = Get-MenuGrid
@@ -1711,6 +2989,14 @@ function Sync-FromUi {
     $script:St.Server = $script:UI.Server.Text.Trim(); $script:St.Domain = $script:UI.Domain.Text.Trim(); $script:St.Login = $script:UI.Login.Text.Trim()
     $script:St.Https = $script:UI.Https.Checked; $script:St.Share = $script:UI.Share.Text.Trim()
     $script:St.Internal = $script:UI.Internal.Text.Trim(); $script:St.Partners = $script:UI.Partners.Text.Trim(); $script:St.Evidence = $script:UI.Evidence.Text.Trim()
+    $script:St.Trusted = $script:UI.Trusted.Text.Trim(); $script:St.YaraExe = $script:UI.YaraExe.Text.Trim(); $script:St.YaraRules = $script:UI.YaraRules.Text.Trim()
+    $script:St.RulesLimit = [int]$script:UI.RulesLimit.Value
+}
+# доверенные учётки: из поля «Доверенные» + текущая учётка (ОИБ)
+function Get-TrustedList { @(@(Split-Items $script:UI.Trusted.Text) + @(([string]$script:St.User -split '\\')[-1]) | Where-Object { $_ } | Sort-Object -Unique) }
+function Read-UiText([string]$prompt, [string]$def = '') {
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    [Microsoft.VisualBasic.Interaction]::InputBox($prompt, 'PostmasterLens', $def)
 }
 function Update-MbxLabel {
     $script:UI.MbxLabel.Text = if ($script:St.Mailbox) { "Выбранный ящик: $($script:St.MailboxName) <$($script:St.Mailbox)>" } else { 'Выбранный ящик: — (вкладка «Ящики»)' }
@@ -1793,6 +3079,15 @@ function Do-LoadCache {
     $script:UI.CacheInfo.Text = ('Кэш: {0} записей за {1:dd.MM.yyyy HH:mm} – {2:dd.MM.yyyy HH:mm} ({3})' -f $rows.Count, $c.Start, $c.End, ($evs -join ', '))
     Write-AppLog $script:UI.CacheInfo.Text
     $script:UI.HuntInfo.Text = 'Кэш загружен. Запустите анализ кнопками ниже. Результаты сохраняются в CSV автоматически.'
+    $w = @(Get-WatchIocs -NoHash)
+    if ($w.Count -and $rows.Count) {
+        $hits = @(Find-Ioc $rows $w)
+        Write-AppLog ("Проверка кэша по списку IOC ({0} шт.): совпадений {1}" -f $w.Count, $hits.Count)
+        if ($hits.Count) {
+            Set-Grid $script:UI.HuntGrid $hits 'hunt_watchlist'
+            $script:UI.HuntInfo.Text = "ВНИМАНИЕ: в загруженном журнале есть совпадения с постоянным списком IOC: $($hits.Count). Они показаны в таблице."
+        }
+    }
 }
 
 function Do-Hunt([string]$kind) {
@@ -1817,6 +3112,12 @@ function Do-Hunt([string]$kind) {
             $t = "Совпадения IOC ($($iocs.Count) шт.: " + ((@($iocs | Group-Object Type | ForEach-Object { "$($_.Name) $($_.Count)" })) -join ', ') + ')'
             Write-AppLog ('IOC: ' + (@($iocs | ForEach-Object { $_.Value }) -join ', '))
         }
+        'watch' {
+            $w = @(Get-WatchIocs -NoHash)
+            if (-not $w.Count) { throw 'Постоянный список IOC пуст (SHA256 в журнале доставки не ищутся).' }
+            $r = Find-Ioc $rows $w
+            $t = "Совпадения с постоянным списком IOC ($($w.Count) шт.)"
+        }
     }
     $r = @($r)
     Set-Grid $script:UI.HuntGrid $r "hunt_$kind"
@@ -1827,7 +3128,8 @@ function Do-Hunt([string]$kind) {
 
 function Do-Analyze {
     $raw = if ($script:St.MailFromFile) { $script:St.MailRaw } else { $script:UI.MailText.Text }
-    $res = Get-MailAnalysis $raw (Get-InternalList) (Get-PartnerList)
+    Sync-FromUi
+    $res = Get-MailAnalysis $raw (Get-InternalList) (Get-PartnerList) (Get-WatchIocs)
     $script:St.MailIocs = $res.Iocs
     Set-Grid $script:UI.MailGrid $res.Rows 'mail_analysis'
     Write-AppLog ("Анализ письма: {0}" -f $res.Rows[0].Значение)
@@ -2005,6 +3307,136 @@ function Do-HashFile {
 }
 
 # ---------- режим -Screenshots: демо-данные и снимки вкладок ----------
+# ---------- v2.0: список IOC, закрепление, аудит, отчёт ----------
+function Update-WatchInfo { if ($script:UI.WatchInfo) { $script:UI.WatchInfo.Text = "в списке: $(@(Get-Watchlist).Count)" } }
+
+function Do-WatchAdd {
+    $iocs = @(ConvertFrom-IocText $script:UI.Ioc.Text)
+    if (-not $iocs.Count) { throw 'Поле IOC пусто.' }
+    $cm = Read-UiText 'Комментарий к IOC (номер инцидента, источник). Можно оставить пустым.' ''
+    $n = Add-ToWatchlist $iocs 'вручную' $cm
+    Update-WatchInfo; Set-Status "В постоянный список IOC добавлено: $n (повторы пропущены)"
+}
+
+function Do-WatchImport {
+    $d = New-Object System.Windows.Forms.OpenFileDialog
+    $d.Filter = 'Списки IOC (*.txt;*.csv)|*.txt;*.csv|Все файлы|*.*'
+    if ($d.ShowDialog() -ne 'OK') { return }
+    $iocs = @(ConvertFrom-IocFile ([IO.File]::ReadAllText($d.FileName, [System.Text.Encoding]::UTF8)))
+    if (-not $iocs.Count) { throw 'В файле не найдено IOC.' }
+    $n = Add-ToWatchlist $iocs ('файл ' + [IO.Path]::GetFileName($d.FileName)) ''
+    Update-WatchInfo; Show-Msg "Прочитано IOC: $($iocs.Count), добавлено новых: $n"
+}
+
+function Do-WatchShow {
+    $w = @(Get-Watchlist)
+    Set-Grid $script:UI.HuntGrid $w 'watchlist' -NoSave
+    $script:UI.HuntInfo.Text = "Постоянный список IOC: $($w.Count) шт. Файл: $script:WatchFile (можно править в Excel/блокноте, разделитель «;»)"
+}
+
+function Do-WatchFromMail {
+    if (-not @($script:St.MailIocs).Count) { throw 'Сначала разберите письмо.' }
+    $cm = Read-UiText 'Комментарий к IOC письма (номер инцидента). Можно оставить пустым.' ''
+    $n = Add-ToWatchlist (ConvertFrom-IocText (@($script:St.MailIocs) -join "`n")) 'письмо' $cm
+    Update-WatchInfo; Show-Msg "В постоянный список IOC добавлено: $n (адреса, домены, IP, SHA256 вложений; повторы пропущены)."
+}
+
+function Do-ConfigCheck([bool]$withRules) {
+    Sync-FromUi; Save-Settings
+    $lim = [int]$script:St.RulesLimit
+    if ($withRules -and -not (Confirm-Ui "Будут прочитаны правила входящих до $lim ящиков: это может занять много времени (порядка секунды на ящик). Продолжить?")) { return }
+    $state = Get-ConfigState $withRules $lim
+    $script:St.ConfigState = $state
+    $rows = @(Get-ConfigFindings $state (Get-InternalList) (Get-TrustedList))
+    Set-Grid $script:UI.CfgGrid $rows 'config_findings'
+    $nr = @($rows | Where-Object { (Get-RiskRank $_.Оценка) -eq 2 }).Count
+    $nw = @($rows | Where-Object { (Get-RiskRank $_.Оценка) -eq 1 }).Count
+    $script:UI.CfgInfo.Text = "Проверено объектов: $(@($state.Items).Count); РИСК: $nr; ВНИМАНИЕ: $nw; недоступных разделов: $(@($state.Errors).Count). Сравните с прошлым снимком, затем сохраните новый."
+    Write-AppLog ("Проверка конфигурации (правила входящих: {0}): {1}" -f $withRules, $script:UI.CfgInfo.Text)
+}
+
+function Do-Snapshot {
+    if (-not $script:St.ConfigState) { throw 'Сначала нажмите «Проверить конфигурацию».' }
+    $f = Save-ConfigSnapshot $script:St.ConfigState
+    $script:St.SnapSaved = $f
+    $script:UI.CfgInfo.Text = "Снимок сохранён: $f  (SHA256 — в файле .sha256 рядом; изменение снимка будет обнаружено)"
+}
+
+function Do-CompareSnapshot([string]$file) {
+    if (-not $script:St.ConfigState) { throw 'Сначала нажмите «Проверить конфигурацию»: сравнивается текущее состояние со снимком.' }
+    if (-not $file) {
+        $f = @(Get-ChildItem -LiteralPath $script:SnapDir -Filter 'state_*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Where-Object { $_.FullName -ne $script:St.SnapSaved } | Select-Object -First 1)
+        if (-not $f.Count) { throw 'Прошлых снимков нет. Сохраните снимок сейчас — в следующий раз будет с чем сравнить.' }
+        $file = $f[0].FullName
+    }
+    $old = Read-ConfigSnapshot $file
+    $rows = @(Compare-ConfigState $old $script:St.ConfigState)
+    if ($old.Integrity -ne 'OK') {
+        $rows = @([pscustomobject]@{ Оценка = $(if ($old.Integrity -eq 'ИЗМЕНЁН') { 'РИСК' } else { 'ВНИМАНИЕ' }); Изменение = 'целостность снимка'; Категория = '-'; Объект = $file; Было = ''; Стало = $old.Integrity }) + $rows
+    }
+    Set-Grid $script:UI.CfgGrid $rows 'config_diff'
+    $script:UI.CfgInfo.Text = "Сравнение со снимком $([IO.Path]::GetFileName($file)) от $($old.Created) ($($old.By)); целостность снимка: $($old.Integrity); различий: $($rows.Count)"
+    Write-AppLog $script:UI.CfgInfo.Text
+}
+
+function Do-AuditRules {
+    $c = Get-Ctx; Sync-FromUi; Save-Settings
+    $e = @(Get-AdminAuditEntries $c.Start $c.End '' $script:UI.AuditUser.Text)
+    $rows = @(Find-SuspiciousAdmin $e (Get-InternalList) (Get-TrustedList))
+    Set-Grid $script:UI.AuditGrid $rows 'audit_suspicious'
+    $nr = @($rows | Where-Object { $_.Оценка -eq 'РИСК' }).Count
+    Set-Status "Аудит: событий $($e.Count), подозрительных $($rows.Count), РИСК: $nr"
+    Write-AppLog ("Аудит администраторов, готовые правила: событий {0}, отобрано {1}, РИСК {2}" -f $e.Count, $rows.Count, $nr)
+}
+
+function New-ReportFile([string]$case, [bool]$mask) {
+    $U = $script:UI
+    $src = @(
+        @('Охота', $U.HuntGrid, $U.HuntInfo.Text), @('Журнал доставки', $U.TrackGrid, $U.TrackInfo.Text), @('Маршрут письма', $U.RouteGrid, $U.RouteSummary.Text),
+        @('Анализ письма', $U.MailGrid, ''), @('Ящики', $U.MbxGrid, ''), @('Закрепление и конфигурация', $U.CfgGrid, $U.CfgInfo.Text),
+        @('Аудит', $U.AuditGrid, ''), @('Выгрузки PST', $U.PstGrid, $U.PstState.Text))
+    $secs = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $src) {
+        $rows = @($p[1].Tag.Rows | Where-Object { $null -ne $_ })
+        if (-not $rows.Count) { continue }
+        $secs.Add(@{ Title = ('{0} ({1})' -f $p[0], $p[1].Tag.Name); Text = [string]$p[2]; Rows = $rows })
+    }
+    $who = if ($script:St.User) { $script:St.User } else { "$([Environment]::UserDomainName)\$([Environment]::UserName)" }
+    $html = New-IncidentReport @{
+        Case = $case; Author = $who; Computer = $env:COMPUTERNAME; Program = "PostmasterLens $script:Version"; ScriptHash = (Get-ProgramHash)
+        Server = $script:St.Server; Mask = $mask; Sections = $secs.ToArray(); Iocs = @(ConvertFrom-IocText $U.Ioc.Text | ForEach-Object { $_.Value })
+        Evidence = @(Get-EvidenceRows $script:OutDir (Get-Date).Date); LogCheck = (Test-LogChain $script:LogFile)
+    }
+    $safe = ($case -replace '[\\/:*?"<>|\s]+', '_').Trim('_')
+    if ($safe.Length -gt 60) { $safe = $safe.Substring(0, 60) }
+    if (-not $safe) { $safe = 'incident' }
+    $file = Join-Path $script:OutDir ('report_{0}_{1}.html' -f $safe, (Stamp))
+    [IO.File]::WriteAllText($file, $html, (New-Object System.Text.UTF8Encoding($true)))
+    [void](Add-HashLine $file)
+    Write-AppLog ("Отчёт по инциденту «{0}»: {1} (разделов {2}, адреса скрыты: {3})" -f $case, $file, $secs.Count, $mask)
+    return $file
+}
+
+function Do-Report {
+    $case = Read-UiText 'Название инцидента (номер заявки, краткое описание):' ('Инцидент ' + (Get-Date).ToString('dd.MM.yyyy'))
+    if (-not $case) { return }
+    $mask = Confirm-Ui "Скрыть адреса в отчёте (u***@домен)?`n`nДа — отчёт для передачи за пределы ОИБ.`nНет — полный отчёт для расследования."
+    $file = New-ReportFile $case $mask
+    Show-Msg "Отчёт сохранён:`n$file`n`nВ отчёт вошли последние результаты каждой вкладки. SHA256 отчёта записан в SHA256SUMS.txt."
+    Start-Process $file
+}
+
+function Do-LogCheck {
+    $rows = @(Get-ChildItem -LiteralPath $script:OutDir -Filter 'log_*.txt' -File | Sort-Object Name | ForEach-Object { Test-LogChain $_.FullName })
+    if (-not $rows.Count) { throw 'Файлов протокола нет.' }
+    $csv = Join-Path $script:OutDir ('log_check_{0}.csv' -f (Stamp))
+    $rows | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8 -Delimiter ';'
+    $bad = @($rows | Where-Object { $_.Оценка -eq 'РИСК' })
+    Write-AppLog ("Проверка целостности протокола: файлов {0}, нарушений {1}; {2}" -f $rows.Count, $bad.Count, $csv)
+    $txt = (@($rows | ForEach-Object { '{0}  {1}: записей {2}, без метки {3} {4}' -f $_.Оценка, [IO.Path]::GetFileName($_.Файл), $_.Записей, $_.'Без метки', $_.Нарушение }) -join "`n")
+    Show-Msg ("$txt`n`nOK — цепочка цела; ВНИМАНИЕ — есть строки без метки (записаны версией 1.x); РИСК — запись изменена, удалена или вставлена.`nCSV: $csv") $(if ($bad.Count) { 'Warning' } else { 'Information' })
+}
+
 function Save-Shot([string]$name) {
     $f = $script:UI.Form
     for ($i = 0; $i -lt 5; $i++) { Pump; Start-Sleep -Milliseconds 100 }
@@ -2073,6 +3505,9 @@ function Invoke-DemoCapture {
     Do-Hunt 'look'; Save-Shot '05-ohota-pohozhie-domeny'
     Do-Hunt 'out'; Save-Shot '06-ohota-ishodyashie'
     Do-Hunt 'ioc'; Save-Shot '07-ohota-ioc'
+    [void](Add-ToWatchlist (ConvertFrom-IocText "c0ntoso[.]kz`r`nevil.ru`r`n198.51.100.7`r`ndrop.box@gmail.com`r`npartner-docs.example") 'демо' 'INC-2026-118')
+    Update-WatchInfo
+    Do-Hunt 'watch'; Save-Shot '14-ohota-spisok-ioc'
 
     # 5. Анализ письма
     Show-DemoTab $U.TabMail
@@ -2081,6 +3516,11 @@ function Invoke-DemoCapture {
     $script:St.MailRaw = $eml; $script:St.MailFromFile = $true
     Do-Analyze
     Save-Shot '08-analiz-pisma'
+    $eml2 = (New-DemoEml2).Raw
+    $U.MailText.Text = $eml2
+    $script:St.MailRaw = $eml2; $script:St.MailFromFile = $true
+    Do-Analyze
+    Save-Shot '15-analiz-vlozheniy'
 
     # 6. Ящики: проверка на компрометацию
     Show-DemoTab $U.TabMbx
@@ -2123,8 +3563,29 @@ function Invoke-DemoCapture {
         [pscustomobject]@{ Время = $t0.AddHours(5); Кто = 'CONTOSO\adm_exch1'; Командлет = 'New-TransportRule'; Объект = 'Блок .iso'; Параметры = 'AttachmentExtensionMatchesWords=iso; RejectMessageReasonText=Blocked'; Успех = 'True'; Ошибка = '' })
     Set-Grid $U.AuditGrid $aud 'audit_admin'
     Save-Shot '12-audit'
+    $U.Trusted.Text = 'OIB-Audit, adm_oib'
+    Set-Grid $U.AuditGrid (Find-SuspiciousAdmin (New-DemoAuditEntries) @('contoso.kz') (Get-TrustedList)) 'audit_suspicious'
+    Save-Shot '18-audit-podozritelnye'
 
-    # 9. Протокол
+    # 9. Закрепление и конфигурация
+    Show-DemoTab $U.TabCfg
+    $script:St.ConfigState = New-DemoConfigState
+    $cf = @(Get-ConfigFindings $script:St.ConfigState @('contoso.kz') (Get-TrustedList))
+    Set-Grid $U.CfgGrid $cf 'config_findings'
+    $U.CfgInfo.Text = "Проверено объектов: $(@($script:St.ConfigState.Items).Count); РИСК: $(@($cf | Where-Object { $_.Оценка -eq 'РИСК' }).Count); ВНИМАНИЕ: $(@($cf | Where-Object { $_.Оценка -eq 'ВНИМАНИЕ' }).Count); недоступных разделов: 0."
+    Save-Shot '16-zakreplenie'
+    $diff = @(Compare-ConfigState (New-DemoOldState) $script:St.ConfigState)
+    Set-Grid $U.CfgGrid $diff 'config_diff'
+    $U.CfgInfo.Text = "Сравнение со снимком state_$((Get-Date).AddDays(-7).ToString('yyyyMMdd'))_090000.json (CONTOSO\adm_oib); целостность снимка: OK; различий: $($diff.Count)"
+    Save-Shot '17-sravnenie-snimkov'
+    Set-Grid $U.CfgGrid $cf 'config_findings' -NoSave
+
+    # отчёт по инциденту (HTML) — копия рядом со снимками
+    $rf = New-ReportFile 'INC-2026-118 Фишинг «Счёт к оплате» и закрепление' $false
+    Copy-Item -LiteralPath $rf -Destination (Join-Path $script:ShotDir 'report-demo.html') -Force
+    Write-Host "  отчёт: $rf"
+
+    # 10. Протокол
     Show-DemoTab $U.TabLog
     Save-Shot '13-protokol'
 }
@@ -2215,6 +3676,7 @@ $U.MinRcpt = New-Num 10 2 100000
 $U.OutThr = New-Num 100 5 1000000
 $U.NewHours = New-Num 24 1 2000
 $U.Ioc = New-Memo 520 70
+$U.WatchInfo = New-Label ''
 $U.HuntInfo = New-Label 'Порядок: 1) задайте период вверху (7-30 дней), 2) загрузите журнал, 3) запускайте анализы.'
 $g = New-GridBox 'hunt'; $U.HuntGrid = $g.Grid
 $U.TabHunt = Add-Tab '4. Охота (Threat Hunting)' (New-Stack @(
@@ -2232,11 +3694,20 @@ $U.TabHunt = Add-Tab '4. Охота (Threat Hunting)' (New-Stack @(
         (New-Flow @((New-Label 'IOC (по одному в строке: адрес, домен, IP, URL, MessageId, текст темы; hxxp и [.] понимаются):'), $U.Ioc,
                 (New-Button 'Искать IOC в кэше' { Invoke-Ui 'Охота: IOC' { Do-Hunt 'ioc' } }),
                 (New-Button 'Очистить IOC' { $script:UI.Ioc.Text = '' }))),
+        (New-Flow @((New-Label 'Постоянный список IOC:'),
+                (New-Button 'Добавить IOC из поля' { Invoke-Ui 'Список IOC' { Do-WatchAdd } }),
+                (New-Button 'Импорт из файла...' { Invoke-Ui 'Список IOC' { Do-WatchImport } }),
+                (New-Button 'Показать список' { Invoke-Ui 'Список IOC' { Do-WatchShow } }),
+                (New-Button 'Проверить кэш по списку' { Invoke-Ui 'Охота: список IOC' { Do-Hunt 'watch' } }),
+                (New-Button 'Открыть файл списка' { if (Test-Path -LiteralPath $script:WatchFile) { Start-Process notepad.exe $script:WatchFile } else { Show-Msg 'Список пока пуст.' } }),
+                $U.WatchInfo, (New-Label '(кэш проверяется по списку автоматически при загрузке; письма — при разборе)'))),
         (New-Flow @($U.HuntInfo)),
         $g.Panel))
 
 # --- вкладка: анализ письма
 $U.MailText = New-Memo 900 200
+$U.YaraExe = New-Text 220 $script:St.YaraExe
+$U.YaraRules = New-Text 220 $script:St.YaraRules
 $U.MailText.Add_TextChanged({ $script:St.MailFromFile = $false })
 $g = New-GridBox 'mail_analysis'; $U.MailGrid = $g.Grid
 $U.TabMail = Add-Tab '5. Анализ письма / вложений' (New-Stack @(
@@ -2249,6 +3720,9 @@ $U.TabMail = Add-Tab '5. Анализ письма / вложений' (New-Stac
                         Set-Status "IOC добавлены: $(@($script:St.MailIocs).Count). Загрузите журнал и нажмите «Искать IOC»." }),
                 (New-Button 'Очистить' { $script:UI.MailText.Text = ''; $script:St.MailRaw = ''; $script:St.MailFromFile = $false }),
                 (New-Label 'Вставьте заголовки (Outlook: Файл - Свойства - Заголовки Интернета) или откройте полный .eml — тогда проверяются и вложения.'))),
+        (New-Flow @((New-Button 'IOC письма -> в постоянный список' { Invoke-Ui 'Список IOC' { Do-WatchFromMail } }),
+                (New-Label '   YARA (необязательно) — yara.exe:'), $U.YaraExe, (New-Label 'правила (.yar или папка):'), $U.YaraRules,
+                (New-Label 'архивы, ISO, OneNote разбираются без внешних программ'))),
         @{ C = $U.MailText; H = 200 },
         $g.Panel))
 
@@ -2312,6 +3786,7 @@ $U.AuditCmd = New-Text 280
 $U.AuditUser = New-Text 160
 $U.AuditMbx = New-Text 240
 $U.AuditForeign = New-Check 'только чужие входы (Admin, Delegate)' $true
+$U.Trusted = New-Text 240 $script:St.Trusted
 $g = New-GridBox 'audit'; $U.AuditGrid = $g.Grid
 $U.TabAudit = Add-Tab '8. Аудит' (New-Stack @(
         (New-Flow @((New-Label 'Действия админов. Командлеты (через запятую, пусто = все):'), $U.AuditCmd, (New-Label 'Кто:'), $U.AuditUser,
@@ -2320,13 +3795,38 @@ $U.TabAudit = Add-Tab '8. Аудит' (New-Stack @(
         (New-Flow @((New-Label 'Доступ к ящику:'), $U.AuditMbx, $U.AuditForeign,
                 (New-Button 'Найти' { Invoke-Ui 'Аудит ящика' { $c = Get-Ctx; $m = $script:UI.AuditMbx.Text.Trim(); if (-not $m) { throw 'Укажите ящик.' }; Set-Grid $script:UI.AuditGrid (Find-MailboxAudit $c.Start $c.End $m $script:UI.AuditForeign.Checked) 'audit_mailbox' } -NeedConn }),
                 (New-Label 'Период — из верхней строки. Аудит ящиков должен быть включён (по умолчанию с Exchange 2019 CU / 2016 CU — проверить).'))),
+        (New-Flow @((New-Button 'Подозрительные действия (готовые правила)' { Invoke-Ui 'Аудит: готовые правила' { Do-AuditRules } -NeedConn }),
+                (New-Label 'Доверенные учётки (ОИБ, служебные; через запятую):'), $U.Trusted,
+                (New-Label 'выгрузки PST, права на ящики, пересылки, правила транспорта и журналирования, роли RBAC, отключение аудита и AMSI; ночь и выходные отмечаются'))),
+        $g.Panel))
+
+# --- вкладка: закрепление и конфигурация
+$U.RulesLimit = New-Num ([int]$script:St.RulesLimit) 10 1000000
+$U.CfgInfo = New-Label 'Правила транспорта и журналирования, коннекторы, автопересылка, опасные роли, пересылка ящиков, AMSI, версия Exchange, Extended Protection, сертификаты.'
+$g = New-GridBox 'config'; $U.CfgGrid = $g.Grid
+$U.TabCfg = Add-Tab '9. Закрепление и конфигурация' (New-Stack @(
+        (New-Flow @(
+                (New-Button 'Проверить конфигурацию' { Invoke-Ui 'Проверка конфигурации' { Do-ConfigCheck $false } -NeedConn }),
+                (New-Button 'То же + правила входящих всех ящиков' { Invoke-Ui 'Проверка конфигурации и правил входящих' { Do-ConfigCheck $true } -NeedConn }),
+                (New-Label 'ящиков не больше:'), $U.RulesLimit)),
+        (New-Flow @(
+                (New-Button 'Сравнить с последним снимком' { Invoke-Ui 'Сравнение снимков' { Do-CompareSnapshot '' } }),
+                (New-Button 'Сравнить с выбранным...' { Invoke-Ui 'Сравнение снимков' {
+                            $d = New-Object System.Windows.Forms.OpenFileDialog
+                            $d.Filter = 'Снимки (state_*.json)|state_*.json'; $d.InitialDirectory = $script:SnapDir
+                            if ($d.ShowDialog() -eq 'OK') { Do-CompareSnapshot $d.FileName } } }),
+                (New-Button 'Сохранить снимок' { Invoke-Ui 'Снимок конфигурации' { Do-Snapshot } }),
+                (New-Button 'Папка снимков' { New-Item -ItemType Directory -Path $script:SnapDir -Force | Out-Null; Start-Process explorer.exe $script:SnapDir }))),
+        (New-Flow @($U.CfgInfo)),
         $g.Panel))
 
 # --- вкладка: протокол
 $U.Log = New-Memo 900 400 $true
-$U.TabLog = Add-Tab '9. Протокол' (New-Stack @(
+$U.TabLog = Add-Tab '10. Протокол' (New-Stack @(
         (New-Flow @((New-Label "Папка результатов: $script:OutDir"),
-                (New-Button 'Открыть папку' { Start-Process explorer.exe $script:OutDir }))),
+                (New-Button 'Открыть папку' { Start-Process explorer.exe $script:OutDir }),
+                (New-Button 'Отчёт по инциденту...' { Invoke-Ui 'Отчёт по инциденту' { Do-Report } }),
+                (New-Button 'Проверить целостность протокола' { Invoke-Ui 'Проверка протокола' { Do-LogCheck } }))),
         $U.Log))
 
 # сборка формы
@@ -2339,6 +3839,7 @@ $form.Controls.Add($top)
 $form.Controls.Add($ss)
 $top.BringToFront()
 Update-MbxLabel
+Update-WatchInfo
 
 $form.Add_FormClosing({
         try { Sync-FromUi; Save-Settings } catch { }

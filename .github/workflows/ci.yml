@@ -40,6 +40,14 @@ jobs:
           if ($LASTEXITCODE -ne 3) { throw "Expected exit code 3 (RISK), got $LASTEXITCODE" }
           exit 0
 
+      - name: Охота по расписанию без сервера (-Hunt) — ожидается код 1
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'hunt'
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -Hunt -ResultDir $dir
+          Write-Host "Exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 1) { throw "Expected exit code 1 (no server), got $LASTEXITCODE" }
+          exit 0
+
       - name: Разрешение экрана 1920x1080 для снимков
         continue-on-error: true
         run: |
@@ -54,7 +62,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Demo mode failed (exit $LASTEXITCODE)" }
           $n = @(Get-ChildItem $dir -Filter *.png).Count
           Write-Host "Screenshots: $n"
-          if ($n -lt 13) { throw "Expected 13 screenshots, got $n" }
+          if ($n -lt 18) { throw "Expected 18 screenshots, got $n" }
+          if (-not (Test-Path (Join-Path $dir 'report-demo.html'))) { throw 'report-demo.html not found' }
 
       - name: Сборка PostmasterLens.exe
         run: |
@@ -64,7 +73,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots
-          path: ${{ runner.temp }}/screenshots/*.png
+          path: |
+            ${{ runner.temp }}/screenshots/*.png
+            ${{ runner.temp }}/screenshots/*.html
 
       - uses: actions/upload-artifact@v4
         with:
