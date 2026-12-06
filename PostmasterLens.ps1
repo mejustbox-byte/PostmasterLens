@@ -534,7 +534,7 @@ function ConvertFrom-IocText([string]$text) {
         if ($type -ne 'Тема' -and $type -ne 'MessageId') { $v = $v.ToLowerInvariant() }
         $out.Add([pscustomobject]@{ Value = $v; Type = $type })
     }
-    return @($out)
+    return $out.ToArray()
 }
 
 function Find-Ioc($rows, $iocs) {
