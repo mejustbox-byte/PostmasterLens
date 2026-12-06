@@ -2548,7 +2548,7 @@ function Invoke-SelfTest {
     $ti = Test-Attachment 'invoice.iso' $d2.Iso
     Check ($ti.Тип -eq 'ISO-образ' -and $ti.Примечания -match 'в образе: INVOICE\.LNK' -and $ti.Примечания -match 'LNK') 'содержимое ISO-образа'
     $to = Test-Attachment 'notes.one' $d2.One
-    Check ($to.Тип -eq 'OneNote' -and $to.Оценка -eq 'РИСК' -and $to.Примечания -match 'встроенных файлов: 1' -and $to.Примечания -match 'run\.hta') 'OneNote: встроенный exe и run.hta'
+    Check ($to.Тип -eq 'OneNote' -and $to.Оценка -eq 'РИСК' -and $to.Примечания -match 'встроенных файлов: 1' -and $to.Примечания -match 'run\.hta') "OneNote: встроенный exe и run.hta [$($to.Тип) | $($to.Оценка) | $($to.Примечания)]"
     $sm = [System.Text.Encoding]::ASCII.GetBytes('<html><script>var d=atob("' + ('QUFB' * 1200) + '");var u=URL.createObjectURL(new Blob([d]));</script></html>')
     Check ((Test-Attachment 'doc.html' $sm).Примечания -match 'собирается в браузере') 'HTML-smuggling: base64 + Blob'
     $a2 = Get-MailAnalysis $d2.Raw $int @() @([pscustomobject]@{ Value = 'partner-docs.example'; Type = 'Domain' })
@@ -2598,12 +2598,12 @@ function Invoke-SelfTest {
     $sa = @(Find-SuspiciousAdmin (New-DemoAuditEntries) $int @('adm_oib'))
     $sv = { param($cmd, $who) @($sa | Where-Object { $_.Командлет -eq $cmd -and $_.Кто -like "*$who" }) }
     Check ($sa.Count -eq 7 -and $sa[0].Оценка -eq 'РИСК') 'правила аудита: 7 событий, РИСК сверху'
-    $ex = & $sv 'New-MailboxExportRequest' 'adm_exch2'
+    $ex = @(& $sv 'New-MailboxExportRequest' 'adm_exch2')
     Check ($ex.Count -eq 1 -and $ex[0].Оценка -eq 'РИСК' -and $ex[0].Причина -match 'нерабочее время') 'ночная выгрузка PST не ОИБ'
     Check ((& $sv 'New-MailboxExportRequest' 'adm_oib')[0].Оценка -eq 'OK') 'выгрузка доверенной учёткой в рабочее время = OK'
     Check ((& $sv 'Set-Mailbox' 'adm_exch2')[0].Оценка -eq 'РИСК' -and (& $sv 'New-TransportRule' 'adm_exch2')[0].Оценка -eq 'РИСК') 'пересылка наружу и BCC-правило'
     Check ((& $sv 'New-ManagementRoleAssignment' 'adm_exch2')[0].Оценка -eq 'РИСК' -and (& $sv 'New-SettingOverride' 'adm_exch2')[0].Причина -match 'нерабочее') 'роль RBAC и AMSI в выходной'
-    Check ((& $sv 'Set-Mailbox' 'adm_exch1').Count -eq 0) 'обычное изменение ящика не попадает в находки'
+    Check (@(& $sv 'Set-Mailbox' 'adm_exch1').Count -eq 0) 'обычное изменение ящика не попадает в находки'
 
     Write-Host 'Версия 2.0: отчёт и SIEM' -ForegroundColor Cyan
     Check ((Hide-Pii 'user1@contoso.kz; a@b.kz') -eq 'u***@contoso.kz; a***@b.kz') 'маскирование адресов'
