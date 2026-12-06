@@ -1064,7 +1064,7 @@ function Test-Attachment([string]$name, [byte[]]$b, [int]$depth = 0) {
             if ($depth -lt 2) { $k = 0; foreach ($x in $emb) { $k++; $risk = Get-MaxRisk $risk (& $inner "встроенный файл $k" $x) } }
         }
         $u = [System.Text.Encoding]::Unicode.GetString($b)
-        $refs = @([regex]::Matches($u, '(?i)[\w\-]+\.(hta|bat|cmd|vbs|js|wsf|exe|lnk|ps1|scr)\b') | ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 5)
+        $refs = @([regex]::Matches($u, '(?i)[\w\-]+\.(hta|bat|cmd|vbs|js|wsf|exe|lnk|ps1|scr)(?![a-z0-9])') | ForEach-Object { $_.Value } | Sort-Object -Unique | Select-Object -First 5)
         if ($refs.Count) { $risk = 'РИСК'; $notes.Add('внутри упоминаются файлы: ' + ($refs -join ', ')) }
     }
     if ($magic -like 'OLE*') {
