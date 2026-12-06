@@ -43,6 +43,31 @@ Get-ManagementRoleAssignment -RoleAssignee adm_<логин> | Format-Table Role,
 - Все действия, выполненные через эти роли, сами записываются в журнал аудита администраторов Exchange: работа ОИБ
   прозрачна и проверяема.
 
+## Закрепление и конфигурация (версия 2.0)
+
+Вкладка **9. Закрепление и конфигурация**, правила аудита и режим `-Hunt` только **читают** настройки. Нужные
+командлеты обычно входят в **View-Only Configuration** и **View-Only Recipients**, но набор зависит от версии и CU
+Exchange, поэтому проверьте их на вкладке 1 после подключения:
+
+| Командлет | Что проверяется | Роль (обычно) |
+|---|---|---|
+| Get-TransportRule | правила транспорта | View-Only Configuration (или Transport Rules) |
+| Get-JournalRule | правила журналирования | View-Only Configuration (или Journaling) |
+| Get-SendConnector | коннекторы отправки | View-Only Configuration |
+| Get-RemoteDomain | автопересылка на внешние домены | View-Only Configuration |
+| Get-ManagementRoleAssignment | кому выданы ApplicationImpersonation, Mailbox Import Export, Mailbox Search | View-Only Configuration (или Role Management) |
+| Get-ExchangeServer | версии серверов | View-Only Configuration |
+| Get-WebServicesVirtualDirectory, Get-OwaVirtualDirectory, Get-EcpVirtualDirectory, Get-OabVirtualDirectory, Get-ActiveSyncVirtualDirectory | Extended Protection | View-Only Configuration |
+| Get-SettingOverride | отключение AMSI и другие переопределения | View-Only Configuration (в Exchange 2016 CU21+/2019 CU11+) |
+| Get-ExchangeCertificate | срок действия сертификатов | Exchange Server Certificates или View-Only Configuration |
+| Get-InboxRule (по всем ящикам) | правила входящих | Mail Recipients или своя роль только с Get-InboxRule |
+
+Если какого-то командлета нет, соответствующий раздел будет помечен «нет доступа», остальные проверятся.
+**Никакие права на изменение для этих проверок не нужны** — не соглашайтесь на Organization Management «для удобства».
+
+Для охоты по расписанию под gMSA достаточно View-Only Recipients, View-Only Configuration, Message Tracking и
+View-Only Audit Logs (без Mailbox Search и Mailbox Import Export) — см. [scheduled-hunt.md](scheduled-hunt.md).
+
 ## Папка для PST
 
 Выгрузку в PST пишет **сам Exchange** (служба Mailbox Replication на сервере), а не учётка ОИБ. Поэтому:

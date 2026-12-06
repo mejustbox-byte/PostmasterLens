@@ -68,8 +68,8 @@ Exchange       X-MS-Exchange-Organization-SCL 6
 Ссылки         contoso.kz                     https://contoso.kz/login
 Ссылки         203.0.113.9                    http://203.0.113.9/x.exe   [IP вместо домена; ссылка на файл опасного типа]
 Ссылки         Текст ≠ адрес                  показано «https://contoso.kz/login», ведёт на c0ntoso.kz
-Вложения       invoice.pdf.exe                DCB8DAF9...7144F8EA  |  202 байт  |  EXE/DLL (MZ)  |  опасное расширение .exe; двойное расширение
-Вложения       Отчёт.docx                     CE9A4BF5...34F68291  |  53 байт   |  ZIP / Office  |  Office-документ с макросами (vbaProject.bin)
+Вложения       invoice.pdf.exe                опасное расширение .exe; двойное расширение  |  EXE/DLL (MZ)  |  202 байт  |  SHA256 DCB8DAF9...7144F8EA
+Вложения       Отчёт.docx                     Office-документ с макросами (vbaProject.bin)  |  ZIP / Office  |  53 байт  |  SHA256 CE9A4BF5...34F68291
 ```
 
 Код выхода `3` (РИСК). Время в маршруте — по часам компьютера (в CI это UTC).
@@ -82,6 +82,22 @@ Get-ChildItem C:\Quarantine\*.eml | ForEach-Object {
     [pscustomobject]@{ Файл = $_.Name; Оценка = @{0='OK';2='ВНИМАНИЕ';3='РИСК';1='ОШИБКА'}[$LASTEXITCODE] }
 } | Format-Table -AutoSize
 ```
+
+### Охота по расписанию (версия 2.0)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -Hunt -Server mail01.contoso.kz -Days 1 -Internal contoso.kz -Partners partner.ru -Trusted "OIB-Audit" -ResultDir D:\OIB\PostmasterLens
+```
+
+Без окна, под текущей учёткой (Kerberos/gMSA). Результаты — в `D:\OIB\PostmasterLens\hunt_<дата>`: CSV по шагам,
+`summary.html`, `findings.jsonl` и `findings.cef` для SIEM. Код выхода: 0 — находок нет, 2 — ВНИМАНИЕ, 3 — РИСК,
+1 — ошибка. Настройка Планировщика заданий и SIEM — в [docs/scheduled-hunt.md](../docs/scheduled-hunt.md).
+
+### Постоянный список IOC из файла (версия 2.0)
+
+`iocs-sample.txt` можно загрузить на вкладке 4 кнопкой **Импорт из файла…**: значения попадут в
+`Документы\PostmasterLens\ioc_watchlist.csv` и будут проверяться при каждой загрузке журнала и каждом разборе
+письма. Подходит и CSV из бюллетеня (берётся первый столбец).
 
 ### Демо-режим со снимками окна
 
