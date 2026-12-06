@@ -1,0 +1,74 @@
+name: CI (Windows PowerShell 5.1)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      # NB: inline run-scripts are saved by the runner WITHOUT BOM -> keep them ASCII-only for PowerShell 5.1
+      - uses: actions/checkout@v4
+
+      - name: Синтаксис всех .ps1 (парсер PowerShell 5.1)
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          $bad = 0
+          foreach ($f in Get-ChildItem -Recurse -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)
+            foreach ($e in $errors) { Write-Host "$($f.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad++ }
+          }
+          if ($bad) { throw "Syntax errors: $bad" }
+          Write-Host 'Syntax OK'
+
+      - name: Самопроверка (-SelfTest)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw "Self-test failed (exit $LASTEXITCODE)" }
+
+      - name: Анализ тестового письма из командной строки (-AnalyzeEml)
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\PostmasterLens.ps1 -AnalyzeEml .\examples\phishing-sample.eml -Internal contoso.kz -Partners partner.ru
+          Write-Host "Exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 3) { throw "Expected exit code 3 (RISK), got $LASTEXITCODE" }
+          exit 0
+
+      - name: Разрешение экрана 1920x1080 для снимков
+        continue-on-error: true
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+
+      - name: Демо-режим и снимки окна (-Screenshots)
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'screenshots'
+          powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\PostmasterLens.ps1 -Screenshots $dir
+          if ($LASTEXITCODE -ne 0) { throw "Demo mode failed (exit $LASTEXITCODE)" }
+          $n = @(Get-ChildItem $dir -Filter *.png).Count
+          Write-Host "Screenshots: $n"
+          if ($n -lt 13) { throw "Expected 13 screenshots, got $n" }
+
+      - name: Сборка PostmasterLens.exe
+        run: |
+          .\Build-Exe.ps1
+          Get-Content .\build_info.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/screenshots/*.png
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PostmasterLens-exe
+          path: |
+            PostmasterLens.exe
+            build_info.txt
